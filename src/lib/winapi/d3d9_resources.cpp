@@ -161,7 +161,8 @@ struct KeptLevels
             pf::perf::uploadCache(bytes, count);
     }
 
-    // The texture cache first; once it is empty, the guest copies of static vertex / index buffers.
+    // The texture cache first (evict oldest LRU levels up to 4 MB per reclaim so hot car/world textures survive
+    // streaming pressure instead of wiping 100% of the cache); once empty, evict static vertex/index shadow copies.
     static bool reclaim()
     {
         {
@@ -169,10 +170,16 @@ struct KeptLevels
             pf::LwLockGuard guard(k.mutex);
             if (k.oldest)
             {
-                pf::logInfo("d3d9: guest memory exhausted, %u kept texture levels (%u bytes) dropped", k.count,
-                            k.bytes);
-                while (k.oldest)
+                constexpr uint32_t TargetFreeBytes = 4u * 1024u * 1024u;
+                uint32_t freedBytes = 0, freedCount = 0;
+                while (k.oldest && freedBytes < TargetFreeBytes)
+                {
+                    freedBytes += k.oldest->bytes;
+                    ++freedCount;
                     k.drop(k.oldest, true);
+                }
+                pf::logInfo("d3d9: guest memory tight, evicted %u oldest texture levels (%u KB; %u levels / %u KB kept)",
+                            freedCount, freedBytes / 1024u, k.count, k.bytes / 1024u);
                 k.report();
                 return true;
             }
@@ -759,7 +766,8 @@ const uint64_t EvictAfterUs = 2000000;
 const DWORD UsageDynamic = 0x200;   // D3DUSAGE_DYNAMIC
 }
 
-Buffer::Buffer(Device* device, Kind kind, UINT size, DWORD usage, DWORD pool, DWORD format)
+Buffer::Buffer(Device* device, Kind kind, UINT size, DWORD usage, DWORD pool, DWORD format,
+               bool allowEmergencyPhycont)
     :   Object(kind)
     ,   m_device(device)
     ,   m_size(size)
@@ -767,7 +775,7 @@ Buffer::Buffer(Device* device, Kind kind, UINT size, DWORD usage, DWORD pool, DW
     ,   m_pool(pool)
     ,   m_format(format)
     ,   m_shadow(new MemMap(size ? size : 1, MemMap::Low, pf::perf::AllocBuffer))
-    ,   m_storage(gpu().createBuffer(size))
+    ,   m_storage(gpu().createBuffer(size, allowEmergencyPhycont))
 {
     device->addRef();
     m_unlockUs = sceKernelGetProcessTimeWide();
@@ -803,6 +811,33 @@ bool Buffer::evictShadows()
     return true;
 }
 
+bool Buffer::releaseIdleRings()
+{
+    Buffers& b = buffers();
+    uint32_t count = 0;
+    uint32_t bytes = 0;
+    {
+        pf::LwLockGuard guard(b.mutex);
+        for (Buffer* buffer : b.all)
+        {
+            for (render::BufferStorage*& slot : buffer->m_ring)
+            {
+                if (slot && !gpu().busy(*slot))
+                {
+                    gpu().release(slot);
+                    slot = nullptr;
+                    ++count;
+                    bytes += buffer->m_size;
+                }
+            }
+        }
+    }
+    if (count)
+        pf::logInfo("d3d9: GPU memory reclaim released %u idle dynamic buffer copies (%u KB)",
+                    unsigned(count), unsigned(bytes / 1024));
+    return count != 0;
+}
+
 Buffer::~Buffer()
 {
     {
@@ -813,6 +848,14 @@ Buffer::~Buffer()
     delete m_shadow;
     if (m_storage)
         gpu().release(m_storage);
+    for (render::BufferStorage*& slot : m_ring)
+    {
+        if (slot)
+        {
+            gpu().release(slot);
+            slot = nullptr;
+        }
+    }
     m_device->release();
 }
 
@@ -982,16 +1025,50 @@ HRESULT Buffer::Unlock(WinApplication* app, x86::CPU& cpu)
     if (!(m_lockFlags & D3DLOCK_NOOVERWRITE) && gpu().busy(*m_storage))
     {
         unlockStats(m_size, m_lockSize, m_lockFlags, m_usage);
-        // Frames in flight read the current copy: a new one with every byte the guest has written (with
-        // D3DLOCK_DISCARD only the locked range: the rest of a discarded buffer is undefined).
-        render::BufferStorage* fresh = gpu().createBuffer(m_size);
+        // Dynamic buffers up to 256 KB recycle up to 3 idle GPU copies in m_ring[] instead of allocating/freeing
+        // every frame; larger buffers release immediately so gxm_buffers does not starve gxm_textures of CDRAM.
+        render::BufferStorage* fresh = nullptr;
+        int emptySlot = -1;
+        if ((m_usage & UsageDynamic) && m_size <= 256 * 1024)
+        {
+            for (int i = 0; i < 3; ++i)
+            {
+                if (!m_ring[i])
+                {
+                    if (emptySlot < 0)
+                        emptySlot = i;
+                }
+                else if (!gpu().busy(*m_ring[i]))
+                {
+                    fresh = m_ring[i];
+                    m_ring[i] = m_storage;
+                    break;
+                }
+            }
+        }
         if (fresh)
         {
             if (discard)
                 memcpy(static_cast<uint8_t*>(fresh->data) + m_lockOffset, shadow + m_lockOffset, m_lockSize);
             else
                 memcpy(fresh->data, shadow, m_size);
-            gpu().release(m_storage);
+            m_storage = fresh;
+            m_storage->writes.fetch_add(1, std::memory_order_release);
+            return D3D_OK;
+        }
+        // Frames in flight read the current copy: a new one with every byte the guest has written (with
+        // D3DLOCK_DISCARD only the locked range: the rest of a discarded buffer is undefined).
+        fresh = gpu().createBuffer(m_size);
+        if (fresh)
+        {
+            if (discard)
+                memcpy(static_cast<uint8_t*>(fresh->data) + m_lockOffset, shadow + m_lockOffset, m_lockSize);
+            else
+                memcpy(fresh->data, shadow, m_size);
+            if (emptySlot >= 0)
+                m_ring[emptySlot] = m_storage;
+            else
+                gpu().release(m_storage);
             m_storage = fresh;
             return D3D_OK;
         }

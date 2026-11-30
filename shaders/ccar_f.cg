@@ -6,13 +6,25 @@
 float4 main(
     float4 vDiffuse : COLOR0,
     float3 vTex0 : TEXCOORD0,
+#ifdef REFLECT
+    float3 vEnvDir : TEXCOORD1,
+    float3 vEnvScale : TEXCOORD2,
+#endif
     uniform sampler2D uTex0,          // DIFFUSEMAP (its stage in the game's pass: FxEffect::m_diffuseStage)
+#ifdef REFLECT
+    uniform samplerCUBE uTex1,        // ENVIROMAP_SAMPLER
+#endif
     uniform float4 uAlphaTest,
-    uniform float4 uVinylScales) : COLOR    // cvVinylScales
+    uniform float4 uVinylScales) : COLOR    // x: cvVinylScales.x, y: 1 masks reflection by tex0.a (glass)
 {
     float4 t = tex2D(uTex0, vTex0.xy);
     float3 decal = t.rgb * lerp(vTex0.zzz, vDiffuse.rgb, uVinylScales.x);
     float4 c = float4(lerp(vDiffuse.rgb, decal, t.a), t.a * vDiffuse.a);
+#ifdef REFLECT
+    float3 env = texCUBE(uTex1, vEnvDir).rgb * vEnvScale;
+    float envMask = lerp(1.0, t.a, uVinylScales.y);
+    c.rgb += env * envMask;
+#endif
     c.rgb = saturate(c.rgb);
 #ifdef ATEST
     if (uAlphaTest.x * saturate(c.a) < uAlphaTest.y)

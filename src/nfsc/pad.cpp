@@ -17,6 +17,7 @@
 //
 // Setting ug2_layout (default on).
 
+#include <lib/controls.h>
 #include <lib/winapp.h>
 #include <platform/config.h>
 #include <platform/log.h>
@@ -95,9 +96,51 @@ const Binding Layout[] =
     { 46, Button, Triangle, 0, 0 },                     // FE button 5
 };
 
+// PS2 Custom layout (setting ps2_layout=on): Cross gas, Square brake/reverse, Circle handbrake, Triangle crew,
+// L1 nitrous, R1 Speedbreaker, shift up/down unbound for now (ready to re-enable later), Rear UL (L2) camera,
+// Rear LL (L3) look back, Select reset car, Start pause, D-pad up engage, left World Map, right SMS;
+// menus: Cross accept, Triangle back, L1/R1 tabs, Rear L2/R2 secondary tabs, Square/Circle extra FE buttons.
+const Binding Ps2Layout[] =
+{
+    { 0, Button, Cross, 0, 0 },                         // gas
+    { 1, Button, Square, 0, 0 },                        // brake / reverse
+    { 2, AxisMinus, StickX, 0, 0 },                     // steer left
+    { 3, AxisPlus, StickX, 0, 0 },                      // steer right
+    { 4, Button, Circle, 0, 0 },                        // handbrake
+    { 5, Button, R, 0, 0 },                             // Speedbreaker (R1)
+    { 6, Button, L, 0, 0 },                             // nitrous (L1)
+    // Shift down (row 7) and shift up (row 8) intentionally unbound for automatic transmission.
+    { 18, Button, Select, 0, 0 },                       // reset car
+    { 19, Button, Triangle, 0, 0 },                     // crew (Triangle)
+    { 20, Button, DpadUp, 0, 0 },                       // engage event / shop
+    { 21, Button, DpadLeft, 0, 0 },                     // HUD pad left (World Map)
+    { 22, Button, DpadRight, 0, 0 },                    // HUD pad right (SMS)
+    { 24, Button, RearUpperLeft, 0, 0 },                // camera (Rear L2)
+    { 25, Button, RearLowerLeft, 0, 0 },                // look back (Rear L3)
+    { 28, Button, Start, 0, 0 },                        // pause
+    { 29, Button, DpadLeft, AxisMinus, StickX },        // menu left
+    { 30, Button, DpadRight, AxisPlus, StickX },        // menu right
+    { 31, Button, DpadUp, AxisMinus, StickY },          // menu up
+    { 32, Button, DpadDown, AxisPlus, StickY },         // menu down
+    { 33, AxisMinus, RightStickX, 0, 0 },               // menu right stick left (world map cursor)
+    { 34, AxisPlus, RightStickX, 0, 0 },                // menu right stick right
+    { 35, RotationMinus, RightStickY, 0, 0 },           // menu right stick up
+    { 36, RotationPlus, RightStickY, 0, 0 },            // menu right stick down
+    { 37, Button, Cross, 0, 0 },                        // accept
+    { 38, Button, Triangle, 0, 0 },                     // back
+    { 39, Button, Start, 0, 0 },                        // start
+    { 40, Button, L, 0, 0 },                            // menu L1
+    { 41, Button, R, 0, 0 },                            // menu R1
+    { 42, Button, RearUpperRight, 0, 0 },               // FE button 0 (Rear R2)
+    { 43, Button, RearUpperLeft, 0, 0 },                // FE button 1 (Rear L2)
+    { 45, Button, Square, 0, 0 },                       // FE button 4
+    { 46, Button, Circle, 0, 0 },                       // FE button 5
+};
+
 const unsigned SignatureRows[] = { 0, 1, 4, 5, 6 };
 
 bool s_enabled = true;
+bool s_ps2Layout = false;
 bool s_haveDefaults[MaxPorts] = {};
 x86::reg32 s_defaults[MaxPorts][DefaultRows][2][3];
 
@@ -118,15 +161,16 @@ void set(win32::WinApplication* app, unsigned port, unsigned row, unsigned secon
     app->getMemory<x86::reg32>(at + 8) = kind ? control : 0;
 }
 
-void apply(win32::WinApplication* app, unsigned port)
+void apply(win32::WinApplication* app, unsigned port, const Binding* table, size_t count)
 {
     for (unsigned row = 0; row < DefaultRows; ++row)
     {
         set(app, port, row, 0, 0, 0);
         set(app, port, row, 1, 0, 0);
     }
-    for (const Binding& b : Layout)
+    for (size_t i = 0; i < count; ++i)
     {
+        const Binding& b = table[i];
         set(app, port, b.row, 0, b.kind, b.control);
         set(app, port, b.row, 1, b.kind2, b.control2);
     }
@@ -158,6 +202,31 @@ bool isDefault(win32::WinApplication* app, unsigned port)
                 return false;
         }
     return true;
+}
+
+// True when bindings match the UG2 Vita layout or an earlier PS2 Custom revision (v1 or v2 where Crew was on Rear L2),
+// so an existing saved profile migrates automatically without wiping the save.
+bool isMigratableLayout(win32::WinApplication* app, unsigned port)
+{
+    static const struct { unsigned row; x86::reg32 control; } Ug2Sig[] = {
+        { 0, R }, { 1, L }, { 4, Cross }, { 5, DpadDown }, { 6, Circle }
+    };
+    static const struct { unsigned row; x86::reg32 control; } Ps2V1Sig[] = {
+        { 0, Cross }, { 1, Square }, { 4, Circle }, { 5, RearLowerRight }, { 6, RearUpperRight }
+    };
+    static const struct { unsigned row; x86::reg32 control; } Ps2V2Sig[] = {
+        { 0, Cross }, { 1, Square }, { 4, Circle }, { 5, R }, { 6, L }, { 19, RearUpperLeft }
+    };
+    auto matches = [&](const auto& sig) {
+        for (const auto& e : sig)
+        {
+            const x86::reg32 at = triple(app, e.row, 2 * port + 2);
+            if (!at || app->getMemory<x86::reg32>(at) != Button || app->getMemory<x86::reg32>(at + 8) != e.control)
+                return false;
+        }
+        return true;
+    };
+    return matches(Ug2Sig) || matches(Ps2V1Sig) || matches(Ps2V2Sig);
 }
 
 // The first version of this layout (2026-11-18) also shifted on the rear upper corners (rows 7 / 8 secondary); a
@@ -193,7 +262,21 @@ void addRightStick(win32::WinApplication* app, unsigned port)
 
 void installPad()
 {
-    s_enabled = pf::Config::getBool("ug2_layout", true);
+    s_ps2Layout = pf::Config::getBool("ps2_layout", false);
+    s_enabled = s_ps2Layout || pf::Config::getBool("ug2_layout", true);
+    // Readable Vita control names in Carbon's Controls menu instead of generic DirectInput "Button 1..16".
+    static const char* const ButtonNames[16] =
+    {
+        "Triangle", "Circle", "Cross", "Square",
+        "Rear L2", "Rear R2", "L1", "R1",
+        "Select", "Start", "Rear L3", "Rear R3",
+        "D-Pad Up", "D-Pad Right", "D-Pad Down", "D-Pad Left"
+    };
+    static const char* const AxisNames[win32::controls::AxisCount] =
+    {
+        "Left Stick X", "Left Stick Y", "Right Stick X", nullptr, nullptr, "Right Stick Y", nullptr, nullptr
+    };
+    win32::controls::setObjectNames(ButtonNames, 16, AxisNames);
 }
 
 // Per Present.
@@ -218,15 +301,46 @@ void padPresent(win32::WinApplication* app, x86::CPU&)
                         unsigned(s_defaults[port][0][0][0]), unsigned(s_defaults[port][0][0][2]),
                         unsigned(s_defaults[port][6][0][0]), unsigned(s_defaults[port][6][0][2]));
         }
-        if (isDefault(app, port))
+        if (s_ps2Layout)
         {
-            apply(app, port);
+            if (isDefault(app, port) || isMigratableLayout(app, port))
+            {
+                apply(app, port, Ps2Layout, sizeof(Ps2Layout) / sizeof(Ps2Layout[0]));
+                pf::logInfo("pad: controller %u set to the PS2 Custom layout (Triangle Crew, L1 NOS, R1 Speedbreaker)",
+                            port);
+            }
+            else
+            {
+                addRightStick(app, port);
+            }
+        }
+        else if (isDefault(app, port))
+        {
+            apply(app, port, Layout, sizeof(Layout) / sizeof(Layout[0]));
             pf::logInfo("pad: controller %u set to the UG2 Vita layout", port);
         }
         else
         {
             dropRearShift(app, port);
             addRightStick(app, port);
+        }
+        // Log the active race gas & crew bindings once on entry to driving state for verification.
+        static bool s_raceLogged = false;
+        if (!s_raceLogged && port == 0 && app->getMemory<x86::reg32>(0x00a99bbc) == 6)
+        {
+            const x86::reg32 gasAt = triple(app, 0, 2);
+            const x86::reg32 crewAt = triple(app, 19, 2);
+            if (gasAt && crewAt)
+            {
+                s_raceLogged = true;
+                pf::logInfo("pad: race bindings port 0: gas {kind %u port %u ctrl %u}, crew {kind %u port %u ctrl %u}",
+                            unsigned(app->getMemory<x86::reg32>(gasAt)),
+                            unsigned(app->getMemory<x86::reg32>(gasAt + 4)),
+                            unsigned(app->getMemory<x86::reg32>(gasAt + 8)),
+                            unsigned(app->getMemory<x86::reg32>(crewAt)),
+                            unsigned(app->getMemory<x86::reg32>(crewAt + 4)),
+                            unsigned(app->getMemory<x86::reg32>(crewAt + 8)));
+            }
         }
     }
 }

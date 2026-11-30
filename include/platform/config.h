@@ -16,6 +16,7 @@ public:
     static bool tryGetInt(const char* key, int* value);
     static bool getBool(const char* key, bool defaultValue);
     static int  getInt(const char* key, int defaultValue);
+    static float getFloat(const char* key, float defaultValue, float minValue, float maxValue);
     static const char* getString(const char* key, const char* defaultValue);
     // Index of the value in names[0..count) (any case); defaultIndex if the key is missing or the value is not one
     // of the names (logged).
@@ -44,6 +45,21 @@ struct LazyInt
     {
         if (value == Unread)
             value = Config::getInt(key, defaultValue);
+        return value;
+    }
+};
+
+struct LazyFloat
+{
+    bool  read = false;
+    float value = 0.0f;
+    float get(const char* key, float defaultValue, float minValue = -1e30f, float maxValue = 1e30f)
+    {
+        if (!read)
+        {
+            value = Config::getFloat(key, defaultValue, minValue, maxValue);
+            read = true;
+        }
         return value;
     }
 };

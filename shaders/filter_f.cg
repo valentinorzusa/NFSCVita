@@ -31,6 +31,9 @@ float4 main(
     if (uAlphaTest.x * saturate(c.a) < uAlphaTest.y)
         discard;
 #endif
+#ifdef SQUARE
+    c.rgb *= c.rgb;
+#endif
 #if FACTOR == 2
     return float4(c.rgb, uBlendFactor.a);
 #elif FACTOR == 3

@@ -14,9 +14,19 @@ void main(
     uniform float4 uPowers,           // cvPowers
     uniform float4 uClampAndScales,   // cvClampAndScales
     uniform float4 uFlakes,           // cvFlakes
+#ifdef REFLECT
+    uniform float4 uWorldView[4],
+    uniform float4 uEnvmapMin,        // pre-scaled by car_reflect_scale
+    uniform float4 uEnvmapRange,      // pre-scaled by car_reflect_scale
+#endif
     float4 out vPosition : POSITION,
     float4 out vDiffuse : COLOR0,
-    float3 out vTex0 : TEXCOORD0)     // xy: texture coordinates, z: oD1.w of technique 2 (decal light)
+    float3 out vTex0 : TEXCOORD0      // xy: texture coordinates, z: oD1.w of technique 2 (decal light)
+#ifdef REFLECT
+    , float3 out vEnvDir : TEXCOORD1
+    , float3 out vEnvScale : TEXCOORD2
+#endif
+    )
 {
     vPosition = aPosition.x * uWvp[0] + aPosition.y * uWvp[1] + aPosition.z * uWvp[2] + uWvp[3];
     float3 n = aNormal;
@@ -33,4 +43,11 @@ void main(
     // car_t2p0_vs oD1.w: luminance of the clamped harmonic light * (s * cvFlakes.w + cvFlakes.z).
     float luminance = dot(saturate(h), float3(0.2125, 0.7154, 0.0721));
     vTex0 = float3(aTex0, luminance * (s * uFlakes.w + uFlakes.z));
+#ifdef REFLECT
+    float vdotn = max(0.01, dot(v, n));
+    float3 r = 2.0 * vdotn * n - v;
+    vEnvDir = r.x * uWorldView[0].xyz + r.y * uWorldView[1].xyz + r.z * uWorldView[2].xyz;
+    float envW = uPowers.z > 0.0 ? pow(vdotn, uPowers.z) : 1.0;
+    vEnvScale = uEnvmapMin.rgb + envW * uEnvmapRange.rgb;
+#endif
 }

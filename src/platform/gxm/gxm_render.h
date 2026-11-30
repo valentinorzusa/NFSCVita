@@ -22,9 +22,12 @@ namespace pf { namespace gxm {
 class GpuHeap
 {
 public:
-    GpuHeap(const char* name, SceKernelMemBlockType type, uint32_t chunkSize, uint32_t attributes);
+    GpuHeap(const char* name, SceKernelMemBlockType type, uint32_t chunkSize, uint32_t attributes,
+            uint32_t phycontReserve = 0);
     ~GpuHeap();
-    void* allocate(uint32_t size, uint32_t alignment);   // null when no block can be added
+    void* tryAllocate(uint32_t size, uint32_t alignment); // existing holes only, never adds a chunk
+    void* allocate(uint32_t size, uint32_t alignment, bool allowEmergencyPhycont = false,
+                   bool allowUserMain = true);            // null when no block can be added
     void free(void* pointer);
     uint32_t largestHole() const;
     void appendHostUse(std::string& line, const char* name) const;
@@ -36,6 +39,7 @@ private:
         SceUID                          uid;
         uint8_t*                        base;
         uint32_t                        size;
+        bool                            dedicated = false;  // single-allocation emergency chunk (never shared)
         std::map<uint32_t, uint32_t>    holes;      // offset -> size
         std::set<std::pair<uint32_t, uint32_t>> bySize;   // (size, offset) of the same holes, for best fit
         void addHole(uint32_t offset, uint32_t size) { holes[offset] = size; bySize.insert({size, offset}); }
@@ -45,13 +49,16 @@ private:
             return holes.erase(it);
         }
     };
-    bool addChunk(uint32_t minimum);
+    bool addChunk(uint32_t minimum, bool allowEmergencyPhycont = false, bool allowUserMain = true);
     void* take(Chunk* c, std::map<uint32_t, uint32_t>::iterator hole, uint32_t start, uint32_t size);
 
     const char*                         m_name;
     SceKernelMemBlockType               m_type;
     uint32_t                            m_chunkSize;
     uint32_t                            m_attributes;
+    uint32_t                            m_phycontReserve = 0;
+    bool                                m_loggedReserve = false;
+    bool                                m_loggedUserReserve = false;
     std::vector<Chunk*>                 m_chunks;
     std::unordered_map<void*, std::pair<Chunk*, uint32_t>> m_used;   // pointer -> chunk, size
     uint32_t                            m_usedBytes = 0;
@@ -116,6 +123,8 @@ struct Texture : render::TextureStorage
     SceGxmTexture       texture;
     SceGxmColorSurface  surfaces[6];    // targets: per face
     uint32_t            lastTicket = 0; // game thread: the last queued upload that writes or reads it
+    std::atomic<bool>   external{false};// hardware video: samplerTexture reads extTexture under m_extTexLock
+    SceGxmTexture       extTexture;
 };
 
 struct Depth : render::DepthStorage
@@ -153,8 +162,8 @@ public:
     void savePrograms(const char* path) const;
     render::TextureStorage* createTexture(const render::TextureDesc& desc);
     // Texture heap memory; frees and waits for released textures before it gives up (null).
-    void* allocateTexture(uint32_t bytes, uint32_t alignment);
-    void* allocateFrom(GpuHeap* heap, uint32_t bytes, uint32_t alignment);
+    void* allocateTexture(uint32_t bytes, uint32_t alignment, bool allowEmergencyPhycont = false);
+    void* allocateFrom(GpuHeap* heap, uint32_t bytes, uint32_t alignment, bool allowEmergencyPhycont = false);
     bool waitForPending();
     void appendHostUse(std::string& line) const;
     void writeTexture(render::TextureStorage* texture, uint32_t face, uint32_t level, const void* data, uint32_t pitch);
@@ -166,10 +175,15 @@ public:
                                uint32_t pitch);
     uint32_t copyTextureAsync(render::TextureStorage* to, const render::TextureStorage* from);
     render::DepthStorage* createDepth(uint32_t width, uint32_t height);
-    render::BufferStorage* createBuffer(uint32_t size);
+    render::BufferStorage* createBuffer(uint32_t size, bool allowEmergencyPhycont = false);
     void release(render::TextureStorage* texture);
     void release(render::DepthStorage* depth);
     void release(render::BufferStorage* buffer);
+    void drainPending();
+    int  setTextureExternalYuv(render::TextureStorage* texture, const void* yuvData, uint32_t width, uint32_t height,
+                               uint32_t formatMode);
+    void clearTextureExternal(render::TextureStorage* texture);
+    void waitIdle();
 
     // Any thread. Ticket 0 is always done.
     bool uploadDone(uint32_t ticket);
@@ -393,6 +407,7 @@ private:
     // Waits until no recorder reads a frame's draws any more.
     void waitRecorders();
 
+    mutable LwMutex         m_extTexLock{"gxm_exttex"};
     SceGxmContext*          m_context = nullptr;
     SceGxmShaderPatcher*    m_patcher = nullptr;
     GpuHeap*                m_textureHeap = nullptr;

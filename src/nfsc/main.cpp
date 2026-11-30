@@ -21,6 +21,9 @@
 #include <mmx.h>
 #include <nfsc.h>
 #include "bankcode.h"
+#include "movies.h"
+#include "online.h"
+#include "prompts.h"
 #include <nfsc_layout.h>
 #include <winapi/d3d9_internal.h>
 #include <winapi/d3d9_native.h>
@@ -147,9 +150,12 @@ namespace nfsc
 {
 void installTexturePackFix(win32::WinApplication& app);
 void installUnlockedAudio(win32::WinApplication& app);
+void installAudioKernels(win32::WinApplication& app);
 void installWidescreen(win32::WinApplication& app);
+void installRenderNatives(win32::WinApplication& app);
 void installPad();
 void padPresent(win32::WinApplication* app, x86::CPU& cpu);
+void setDrivingActive(bool driving);
 }
 
 static void logHeap(const char* why)
@@ -246,17 +252,62 @@ void pokePresent(win32::WinApplication* app)
         app->getMemory<x86::reg32>(poke.first) = poke.second;
 }
 
-// Setting car_reflections (default on): off writes 0 to g_CarEnvironmentMapEnable [0xa65340] at every Present;
-// 0072ecc8 checks it every frame before drawing the car environment map (one 256x256 pass of 50-90 world draws in
-// lowlod, ~10% of a race frame's draws). Off was +11 % before thread_normal (17.1 / 17.2 vs 16.3 / 14.4 fps, runs
-// 198-203) but nothing measurable after it (off 17.7, on 18.5, runs 216 / 217), and the pass also feeds the car's
-// light from the surroundings: off, cars were lit bright and flat in dark streets (user report, run 217 shots).
+// Setting car_reflections (default on): off writes 0 to g_CarEnvironmentMapEnable [0xa65340] at every Present.
+// Setting road_reflections (default off): Vita's cworld_f / cworldhl_f shaders never sample the road reflection
+// texture (MISCMAP1 is only used by csky_f for the moon), so leaving g_RoadReflectionEnable [0xa65358] non-zero on
+// Medium/High presets wastes a full extra world render pass (sub_72e0f0, hundreds of draw calls) every frame.
 void carReflectionPresent(win32::WinApplication* app)
 {
-    static pf::LazyBool s_off_setting;
-    const bool s_off = !s_off_setting.get("car_reflections", true);
-    if (s_off)
+    static pf::LazyBool s_carRefl_setting;
+    if (!s_carRefl_setting.get("car_reflections", true))
         app->getMemory<x86::reg32>(0x00a65340) = 0;
+    static pf::LazyBool s_roadRefl_setting;
+    if (!s_roadRefl_setting.get("road_reflections", false))
+        app->getMemory<x86::reg32>(0x00a65358) = 0;
+    if (app->getMemory<x86::reg32>(0x00a99bbc) == 6)
+    {
+        const uint32_t env = app->getMemory<x86::reg32>(0x00a65340);
+        const uint32_t road = app->getMemory<x86::reg32>(0x00a65358);
+        const uint32_t worldLod = app->getMemory<x86::reg32>(0x00a65370);
+        const uint32_t carLod = app->getMemory<x86::reg32>(0x00a65378);
+        const uint32_t shader = app->getMemory<x86::reg32>(0x00a63e60);
+        const uint32_t vis = app->getMemory<x86::reg32>(0x00a65394);
+        const uint32_t blur = app->getMemory<x86::reg32>(0x00a65360);
+        const uint32_t sig = (env & 7u) | ((road & 7u) << 3) | ((worldLod & 7u) << 6) | ((carLod & 3u) << 9)
+                           | ((shader & 7u) << 11) | ((vis & 3u) << 14) | ((blur & 3u) << 16);
+        static uint32_t s_lastSig = 0xffffffffu;
+        if (sig != s_lastSig)
+        {
+            s_lastSig = sig;
+            pf::logInfo("gfx: envmap=%u roadRefl=%u worldLod=%u carLod=%u shader=%u visTreat=%u motionBlur=%u",
+                        unsigned(env), unsigned(road), unsigned(worldLod), unsigned(carLod), unsigned(shader),
+                        unsigned(vis), unsigned(blur));
+        }
+    }
+}
+
+// Setting world_detail (-1 = leave gfx_detail preset, 0..3 = override g_WorldLodLevel [0xa65370]).
+// 007110c0 returns 2 when g_WorldLodLevel is 2 or 3, which lets 0079fa60 draw high-detail scenery models (cranes,
+// rooftop structures, complete upper buildings) that lack a low-detail fallback, without raising g_CarLodLevel or
+// shader detail. Setting particles (default on): off clears g_ParticleSystemEnable [0xa6536c].
+void worldDetailPresent(win32::WinApplication* app)
+{
+    static pf::LazyInt s_worldDetail_setting;
+    const int worldDetail = s_worldDetail_setting.get("world_detail", -1);
+    if (worldDetail >= 0 && worldDetail <= 3)
+    {
+        static bool s_logged = false;
+        if (!s_logged)
+        {
+            s_logged = true;
+            pf::logInfo("world_detail: g_WorldLodLevel [0xa65370] = %d (setting world_detail)", worldDetail);
+        }
+        app->getMemory<x86::reg32>(0x00a65370) = x86::reg32(worldDetail);
+        app->getMemory<x86::reg32>(0x00b69bbc) = worldDetail >= 2 ? 0u : 1u;
+    }
+    static pf::LazyBool s_particles_setting;
+    if (!s_particles_setting.get("particles", true))
+        app->getMemory<x86::reg32>(0x00a6536c) = 0;
 }
 
 // Setting pool_log (diagnostic, seconds, default 0 = off): every N s, the free lists of the game's bMalloc pools
@@ -345,7 +396,18 @@ void simRatePresent(win32::WinApplication* app)
     // The step loop (00672f02) adds a step to the simulation clock from its own 1/60 copy (its only reader); left
     // at 1/60, that clock ran at half speed at 30 Hz (run 327, user: strange, slower after jumps).
     app->getMemory<float>(0x009db360) = 1.0f / float(s_hz);
-    pf::logInfo("sim_hz: simulation steps at %d Hz (game: 60)", s_hz);
+    if (s_hz < 60 && pf::Config::getBool("sim_stabilize", true))
+    {
+        // EngineRacer clutch/engaged RPM sync gain [0x00a63884] (game: 20.0f; read only at 00700367 & 00700594):
+        // at 30 Hz, 20*(1/30)/I_eng exceeds 1.0 on low-flywheel hypercars and overshoots every step.
+        const float extraDt = (1.0f / float(s_hz)) - (1.0f / 60.0f);
+        const float syncGain = 20.0f / (1.0f + (20.0f * extraDt) / 0.50f);
+        app->getMemory<float>(0x00a63884) = syncGain;
+        pf::logInfo("sim_hz: simulation steps at %d Hz (game: 60), engine sync gain %.2f (game: 20.00)",
+                    s_hz, double(syncGain));
+    }
+    else
+        pf::logInfo("sim_hz: simulation steps at %d Hz (game: 60)", s_hz);
 }
 
 // The open front-end screens (FEng packages), walked as cFEng::IsPackageInControl 00572350 does: cFEng * at
@@ -359,7 +421,8 @@ bool menuScreen(const std::string& name)
 {
     static const char* const Menus[] = { "WorldMap", "Pause", "Dialog", "Options", "Sms", "Jukebox", "Controller",
                                          "Keyboard", "MC_", "PostRace", "PostPursuit", "PostStages", "Busted",
-                                         "GameOver", "GameWon", "RewardCard", "BonusCards", "BossDefeated" };
+                                         "GameOver", "GameWon", "RewardCard", "BonusCards", "BossDefeated",
+                                         "Online", "GameRoom" };
     for (const char* m : Menus)
         if (name.find(m) != std::string::npos)
             return true;
@@ -402,6 +465,9 @@ void feLogPresent(win32::WinApplication* app)
         names += inControl ? "*" + one : one;
     }
     textEntryPresent(app, control);
+    const x86::reg32 flow = word(0x00a99bbc);
+    nfsc::setDrivingActive(flow == 6 && !menu && !map);
+    win32::d3d9::setMenuState(flow == 3, menu || map);
     win32::Gamepad::setPointerEnabled(menu || map);
     win32::Gamepad::setMapScreen(map);
     // Once: the front-end manager 0xa604b8 (00570230), whose virtual +4 takes WM_CHAR (00712219): where typed text
@@ -453,11 +519,13 @@ void textEntryPresent(win32::WinApplication* app, const std::string& screen)
             break;
         text[i] = c < 0x80 ? char(c) : '?';
     }
+    const bool isOnlineInput = screen.find("PCOnline") != std::string::npos
+                            || screen.find("Online") != std::string::npos;
     const char* title = screen.find("SaveGhost") != std::string::npos ? "Ghost name"
-                      : screen.find("PCOnline") != std::string::npos ? "Online account"
+                      : isOnlineInput ? "Online account"
                       : "Profile name";
     win32::Gamepad::setTextCommitKeys(true);
-    win32::Gamepad::editText(title, text, maxLength, " .-_", true);
+    win32::Gamepad::editText(title, text, maxLength, isOnlineInput ? " .-_@" : " .-_", true);
     pf::logInfo("fe: text entry on %s, at most %u characters, text \"%s\"", screen.c_str(), unsigned(maxLength), text);
 }
 
@@ -510,13 +578,69 @@ void frameMarkPresent()
     pf::sampler::mark(0x80000000u | ((++s_frame & 0x7fff) << 8) | ms);
 }
 
+// Guard Lua AwardPoints bindings (0x006565b0 and tail-jump alias 0x0065c000, both invoked via sub_6592d0's
+// dynamic_call): when Lua passes a handle that is null, despawned, or a non-racer (e.g. a police car during an
+// 8-car race with pursuit), sub_6592d0 passes esi=NULL or sub_655870 returns -1; sub_6565b0 then decrements -1
+// to -2 (corrupting memory 1800 bytes before GRaceStatus [0xa98284]) and dereferences [esi]->vtable[+0x20] ->
+// dynamic_call(0) trap. Skip cleanly whenever racer is invalid or not in GRaceStatus.
+win32::MethodPtr s_origAwardPoints = nullptr;
+uint32_t s_awardPointsSkipped = 0;
+
+void guardedAwardPoints(win32::WinApplication* app, x86::CPU& cpu)
+{
+    const x86::reg32 racer = win32::MemMap::isGuestRange(cpu.esp + 4, 4) ? rc::ld32(cpu.esp + 4) : 0u;
+    const x86::reg32 raceStatus = rc::ld32(0x00a98284u);
+    bool valid = raceStatus != 0 && racer != 0 && win32::MemMap::isGuestRange(racer, 4);
+    if (valid)
+    {
+        const x86::reg32 vtable = rc::ld32(racer);
+        valid = vtable != 0 && win32::MemMap::isGuestRange(vtable + 0x20u, 4) && rc::ld32(vtable + 0x20u) != 0;
+    }
+    int32_t racerIdx = -1;
+    if (valid)
+    {
+        // sub_655870(racer) (cdecl): returns 1-based racer index in GRaceStatus [0xa98284], or -1 if not found.
+        const x86::reg32 savedEax = cpu.eax, savedEcx = cpu.ecx, savedEdx = cpu.edx, savedEsp = cpu.esp;
+        cpu.esp -= 8;
+        rc::st32(cpu.esp + 0, 0x006565d3u);
+        rc::st32(cpu.esp + 4, racer);
+        app->dynamic_call(0x00655870u, cpu);
+        racerIdx = x86::sreg32(cpu.eax);
+        cpu.esp = savedEsp;
+        cpu.eax = savedEax;
+        cpu.ecx = savedEcx;
+        cpu.edx = savedEdx;
+        if (cpu.terminate)
+            return;
+        valid = racerIdx >= 1;
+    }
+    if (!valid)
+    {
+        if (++s_awardPointsSkipped <= 8 || (s_awardPointsSkipped & (s_awardPointsSkipped - 1)) == 0)
+            pf::logInfo("lua: AwardPoints skipped invalid/non-racer 0x%08x (idx=%d, count=%u)",
+                        unsigned(racer), int(racerIdx), unsigned(s_awardPointsSkipped));
+        // cdecl void return: pop return address only; caller cleans arguments.
+        cpu.esp += 4;
+        return;
+    }
+    s_origAwardPoints(app, cpu);
+}
+
+void installLuaCrashFix(win32::WinApplication& app)
+{
+    s_origAwardPoints = app.replaceMethod(0x006565b0u, &guardedAwardPoints);
+    app.replaceMethod(0x0065c000u, &guardedAwardPoints);
+}
+
 // Per Present: the pad layout (pad.cpp), car_reflections, pool_fill, sim_hz, debug_poke, pool_log, then ai_drive.
 void framePresent(win32::WinApplication* app, x86::CPU& cpu)
 {
     ++nfsc::g_presentedFrames;
     frameMarkPresent();
     nfsc::padPresent(app, cpu);
+    nfsc::online::onPresent(app, cpu);
     carReflectionPresent(app);
+    worldDetailPresent(app);
     poolFillPresent(app);
     simRatePresent(app);
     feLogPresent(app);
@@ -763,8 +887,11 @@ int main(int, char**)
             win32::MemMap::reserveTop(74368384);
         // Texture-pack chunk handlers: unlink pending pack data on unload (run 74 crash, texturepacks.cpp).
         nfsc::installTexturePackFix(app);
+        // Lua AwardPoints null/non-racer guard (police/despawned vehicle crash in 8-car races).
+        installLuaCrashFix(app);
         // The EA audio thread runs in parallel with the game, as on PC (audio_thread.cpp).
         nfsc::installUnlockedAudio(app);
+        nfsc::installAudioKernels(app);
         // Setting audio_thread_core: the core of the EA audio thread (0x008a800c). "audio" (default, core 2: SceAudioOut
         // mixer and timer service), "helper" (core 3 with CapUnlocker, shared with the other guest threads, io, a job
         // phase worker and a GXM command list worker) or "render" (core 1). Runs 229-236: on core 3 the game spent
@@ -784,14 +911,17 @@ int main(int, char**)
         pf::logInfo("memory: audio pool [0xc2b404] %d KB (PC: 32768)", audioKb);
         // Widescreen: HUD/menu layout and projection slots for the 960x544 display (widescreen.cpp).
         nfsc::installWidescreen(app);
-        // [0xa9e6d8] is the game's skip-movies switch (Extra Options): a front-end movie object (005baea0, type 7)
-        // that finds it set posts "movie done" (0xc3960eb9) at once. Movies are slow (VP6 decoded by guest code,
-        // ~8 fps) and grey (no shader translation yet), so they are skipped unless skip_movies=off.
-        if (pf::Config::getBool("skip_movies", true))
+        // Native ARM/NEON render-submission hooks (render_natives.cpp: Effect::SetTransforms 0x0071e660).
+        nfsc::installRenderNatives(app);
+        // [0xa9e6d8] is the game's skip-movies switch: when off (default), hardware SceAvPlayer (movies.cpp) plays
+        // converted MOVIES/*.mp4 files at full speed and full colour; unconverted files are skipped cleanly unless
+        // movie_software_fallback=on. Set skip_movies=on to bypass all movies unconditionally.
+        if (pf::Config::getBool("skip_movies", false))
         {
             app.getMemory<x86::reg32>(0x00a9e6d8) = 1;
             pf::logInfo("movies: skipped ([0xa9e6d8] = 1, setting skip_movies)");
         }
+        nfsc::movies::configure();
         // EA's audio thread (start 008a800c, loop 008a7de6) mixes what is due since its start time (008a7c75:
         // elapsed ms * rate - mixed) in 256-sample chunks under the execution lock; after a stall it mixed slower
         // than real time and never let the game run again (run 55). Its clock is paced instead.
@@ -808,6 +938,8 @@ int main(int, char**)
         // ("M3GTRCAREERSTART"). For test runs without pressing through the menus.
         s_aiDrive = pf::Config::getBool("ai_drive", false);
         nfsc::installPad();
+        nfsc::prompts::configure();
+        nfsc::online::init(app, s_dataDirectory.c_str());
         win32::d3d9::bridge::setPresentHook(framePresent);
         if (pf::Config::getBool("boot_race", false))
         {
@@ -835,6 +967,8 @@ int main(int, char**)
         if (!win32::File::setCurrentDirectory(s_guestGameFolder))
             pf::fatal("%s (the game folder) is missing", s_guestGameFolder);
         app.execute();
+        nfsc::online::shutdown();
+        nfsc::movies::shutdown();
         win32::d3d9::bridge::drain();
     }
     pf::logInfo("NFSCVita exiting");

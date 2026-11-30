@@ -13,6 +13,7 @@
 #include "crt.h"
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
@@ -133,6 +134,7 @@ struct SharedSlot
 {
     std::vector<uint8_t> value;
     Object* texture = nullptr;      // bound: one reference
+    uint32_t rev = 1;
 };
 
 struct FxParam
@@ -143,15 +145,21 @@ struct FxParam
     std::vector<uint32_t> annotations;
     Object* texture = nullptr;      // set with SetTexture (bound: one reference); shared: slot->texture (tex())
     bool shared = false;            // one value across the effects of a pool
+    bool isWvp = false;             // WorldViewProj: changes every draw, tracked separately from non-WVP gen
     SharedSlot* slot = nullptr;     // shared parameters of an effect in a pool (joinPool)
     reg32 guestName = 0, guestSemantic = 0;
+    uint32_t ownRev = 1;
     std::vector<uint8_t>& v()               { return slot ? slot->value : value; }
     const std::vector<uint8_t>& v() const   { return slot ? slot->value : value; }
     Object*& tex()                          { return slot ? slot->texture : texture; }
     Object* tex() const                     { return slot ? slot->texture : texture; }
+    uint32_t& rev()                         { return slot ? slot->rev : ownRev; }
+    uint32_t rev() const                    { return slot ? slot->rev : ownRev; }
 };
 
 enum FxName : uint8_t { FxNameUnknown, FxNameOther, FxNameSky, FxNameWorldReflect, FxNameWorldPrelit };
+
+const float s_zeroFloats[256] = {};
 
 struct FxPass
 {
@@ -169,6 +177,7 @@ struct FxPass
     bool commitCached = false;
     int8_t headlight = -1;              // world family: stage 1 is HEADLIGHT_SAMPLER_OLD (1) or not (0)
     int8_t diffuseStage = -1;           // car family: stage of DIFFUSEMAP_SAMPLER
+    int8_t envStage = -2;               // IDI_CAR_FX: stage of ENVIROMAP_SAMPLER (-2: unparsed, -1: none)
     // BeginPass's states in their order, built on first use (applyPass): kind 0 render state (a = state), 1 stage
     // state (b = stage, a = type), 2 sampler state (b = stage, a = type), 3 a state the loop handles itself
     // (a = index in states: sampler texture, pixel shader). Walking the 112-byte FxStates and checking each was
@@ -388,27 +397,81 @@ public:
     }
 
     bool parse(const uint8_t* blob, size_t size);
+    void cacheParamIndices();
     void describe() const;
     void joinPool();
 
     // ---- Handles ----
 
-    FxParam* param(reg32 h)
+    struct NameCacheSlot
     {
-        if ((h & HandleTagMask) == HandleParam)
+        reg32    addr = 0;
+        uint32_t first4 = 0;
+        int16_t  index = -1;
+        uint8_t  constRdata = 0;
+    };
+
+    inline FxParam* param(reg32 h)
+    {
+        if (__builtin_expect((h & HandleTagMask) == HandleParam, 1))
             return (h & 0xffffff) < m_params.size() ? &m_params[h & 0xffffff] : nullptr;
+        if (__builtin_expect(h != 0 && (h & 0xF0000000) != 0xF0000000 && (h & HandleTagMask) == 0, 1))
+        {
+            const NameCacheSlot& c = m_nameCache[((h >> 2) ^ (h >> 8)) & 63u];
+            if (__builtin_expect(c.addr == h && c.index >= 0, 1))
+            {
+                if (__builtin_expect(c.constRdata != 0, 1))
+                {
+                    uint32_t w;
+                    memcpy(&w, g_guestBase + h, 4);
+                    if (__builtin_expect(w == c.first4, 1))
+                        return &m_params[size_t(c.index)];
+                }
+                else
+                {
+                    const std::string& pname = m_params[size_t(c.index)].t.name;
+                    if (memcmp(pname.c_str(), g_guestBase + h, pname.size() + 1) == 0)
+                        return &m_params[size_t(c.index)];
+                }
+            }
+        }
+        return paramSlow(h);
+    }
+    __attribute__((noinline)) FxParam* paramSlow(reg32 h)
+    {
         if ((h & HandleTagMask) == HandleAnnotation)
             return (h & 0xffffff) < m_annotations.size() ? &m_annotations[h & 0xffffff] : nullptr;
         if (!h || (h & 0xF0000000) == 0xF0000000)
             return nullptr;
+        int found = -1;
         // A name: cached by guest address, checked against the name (the string at h may change).
         for (const std::pair<reg32, int>& c : m_nameIndices)
-            if (c.first == h && m_params[size_t(c.second)].t.name == reinterpret_cast<const char*>(g_guestBase + h))
-                return &m_params[size_t(c.second)];
-        const int i = paramIndex(guestString(h));
-        if (i >= 0 && m_nameIndices.size() < 64)
-            m_nameIndices.emplace_back(h, i);
-        return i >= 0 ? &m_params[size_t(i)] : nullptr;
+        {
+            const std::string& pname = m_params[size_t(c.second)].t.name;
+            if (c.first == h && memcmp(pname.c_str(), g_guestBase + h, pname.size() + 1) == 0)
+            {
+                found = c.second;
+                break;
+            }
+        }
+        if (found < 0)
+        {
+            found = paramIndex(guestString(h));
+            if (found >= 0 && m_nameIndices.size() < 64)
+                m_nameIndices.emplace_back(h, found);
+        }
+        if (found >= 0)
+        {
+            NameCacheSlot& slot = m_nameCache[((h >> 2) ^ (h >> 8)) & 63u];
+            slot.addr = h;
+            slot.index = int16_t(found);
+            // NFSC.exe .rdata string literals [0x009c1000..0x00a4a000) never mutate; first4 guards against any patch.
+            slot.constRdata = (h >= 0x009c1000u && h + 4u <= 0x00a4a000u && m_params[size_t(found)].t.name.size() >= 3) ? 1u : 0u;
+            if (slot.constRdata)
+                memcpy(&slot.first4, g_guestBase + h, 4);
+            return &m_params[size_t(found)];
+        }
+        return nullptr;
     }
     // paramIndex for string literals (the families' parameter names), cached by pointer.
     int literalIndex(const char* name) const
@@ -465,7 +528,27 @@ public:
     // A shared parameter's value reaches the other effects of the pool.
     // (Run 65: the name search over every effect on each set took 7% of the game thread's time.)
     // Shared parameters live in their pool slot (FxParam::slot): nothing to copy.
-    void shareParam(const FxParam&) {}
+    // Bump the parameter's revision so applyFamily can skip unchanged carbonBlockStore calls, and track
+    // non-WVP float changes so applyFamily can fast-path WVP-only updates in a single comparison.
+    void shareParam(FxParam& p)
+    {
+        uint32_t r = ++p.rev();
+        if (__builtin_expect(r == 0, 0))
+            p.rev() = 1;
+        if (!p.isWvp && !p.t.texture())
+        {
+            if (p.slot)
+            {
+                if (++s_sharedNonWvpGen == 0)
+                    s_sharedNonWvpGen = 1;
+            }
+            else
+            {
+                if (++m_localNonWvpGen == 0)
+                    m_localNonWvpGen = 1;
+            }
+        }
+    }
     static void setTexture(FxParam& p, Object* texture)
     {
         Object*& current = p.tex();
@@ -498,11 +581,37 @@ public:
                     : m_skyProcedural ? EffectKindCarbonSky : EffectKindCarbonWorld;
         // Car family: the stage the diffuse map is on (s0 in IDI_CAR_FX technique 2, s1 in technique 3).
         effect.pass = m_family == FamilyCar ? m_diffuseStage : 0;
-        effect.pad[0] = effect.pad[1] = 0;
+        effect.pad[0] = (m_family == FamilyCar && m_carReflectActive && m_envStage >= 0) ? uint8_t(m_envStage) : 0xffu;
+        effect.pad[1] = 0;
         for (uint32_t i = 0; i < render::MaxSamplers; ++i)
             textures[i] = nullptr;
     }
     const char* effectName() const override { return m_name.c_str(); }
+    bool isCarbonScreen() const override { return m_family == FamilyScreen; }
+    bool cullCarDraw(uint32_t primitives) const override
+    {
+        if (m_family != FamilyCar || inFrontend())
+            return false;
+        static pf::LazyFloat s_carCullDist_setting;
+        const float d = s_carCullDist_setting.get("car_cull_dist", 55.0f, 0.0f, 10000.0f);
+        static pf::LazyInt s_carMinPrims_setting;
+        const uint32_t minPrims = uint32_t(std::max(0, s_carMinPrims_setting.get("car_distant_min_prims", 30)));
+        if (d > 0.0f && minPrims > 0 && m_carEyeDistSq > d * d && primitives < minPrims)
+            return true;
+        // Mid-range non-player cars (22-55 m): skip sub-pixel micro-parts (< 12 prims: bolts/badges/clips)
+        // while keeping all body panels, wheels, spoilers, glass, bumpers and lights 100% intact.
+        static pf::LazyInt s_carMidMinPrims_setting;
+        const uint32_t midMin = uint32_t(std::max(0, s_carMidMinPrims_setting.get("car_mid_min_prims", 12)));
+        return midMin > 0 && m_carEyeDistSq > 484.0f && primitives < midMin;
+    }
+    uint32_t carReflectMinPrims(uint32_t baseMinPrims) const override
+    {
+        if (m_family != FamilyCar || inFrontend() || m_carEyeDistSq <= 110.25f)
+            return baseMinPrims;    // player car (< 10.5 m) and garage showcase: full reflections
+        static pf::LazyInt s_otherReflectMinPrims_setting;
+        const uint32_t otherMin = uint32_t(std::max(1, s_otherReflectMinPrims_setting.get("car_other_reflect_min_prims", 80)));
+        return otherMin > baseMinPrims ? otherMin : baseMinPrims;
+    }
     void dump(const void* vertices, uint8_t layout) const override
     {
         float m[16], pos[3] = { 0, 0, 0 }, pb[4] = {};
@@ -526,6 +635,8 @@ public:
         if (m_device && m_device->kind() == KindDevice)
         {
             Device* d = static_cast<Device*>(m_device);
+            d->setSkipDraws(false);
+            d->setSkipOffscreenDraws(false);
             if (d->effectPass() == this)
                 d->setEffectPass(nullptr);
         }
@@ -558,6 +669,46 @@ public:
             memset(reinterpret_cast<uint8_t*>(out) + copied, 0, n * 4 - copied);
         return true;
     }
+    const float* floatsPtr(int16_t idx, uint32_t n, float* scratch) const
+    {
+        if (idx < 0)
+            return s_zeroFloats;
+        const std::vector<uint8_t>& v = m_params[size_t(idx)].v();
+        const size_t need = size_t(n) * 4;
+        if (__builtin_expect(v.size() >= need, 1))
+            return reinterpret_cast<const float*>(v.data());
+        memset(scratch, 0, need);
+        memcpy(scratch, v.data(), v.size());
+        return scratch;
+    }
+
+    struct ParamIndices
+    {
+        int16_t wvp = -1;
+        int16_t texOffset = -1;
+        int16_t powerBrightness = -1;
+        int16_t skyFogFalloff = -1;
+        int16_t fogColour = -1;
+        int16_t localEyePos = -1;
+        int16_t timeTicker = -1;
+        int16_t worldView = -1;
+        int16_t ambientColour = -1;
+        int16_t blendMatrices = -1;
+        int16_t pcaX = -1;
+        int16_t pcaY = -1;
+        int16_t pcaZ = -1;
+        int16_t harmonic = -1;
+        int16_t diffuseMin = -1;
+        int16_t diffuseRange = -1;
+        int16_t powers = -1;
+        int16_t clampAndScales = -1;
+        int16_t vinylScales = -1;
+        int16_t flakes = -1;
+        int16_t envmapMin = -1;
+        int16_t envmapRange = -1;
+        int16_t headlightWvp = -1;
+        int16_t headlightScale = -1;
+    } m_idx;
 
     std::vector<FxParam>        m_params;
     std::vector<FxParam>        m_annotations;
@@ -567,11 +718,34 @@ public:
     uint32_t                    m_pass = 0xffffffff;
     bool                        m_begun = false;
     reg32                       m_guestCreator = 0;
+    uint32_t paramRev(int16_t idx) const
+    {
+        return idx >= 0 ? m_params[size_t(idx)].rev() : 1u;
+    }
+
+    uint32_t                    m_slotRev[CarbonSlotCount] = {};
+    uint32_t                    m_lastEnvRev[3] = {};
+    uint32_t                    m_localNonWvpGen = 1;
+    uint32_t                    m_lastLocalGen = 0;
+    uint32_t                    m_lastSharedGen = 0;
+    uint32_t                    m_lastAppliedTech = 0xffffffffu;
+    uint32_t                    m_lastAppliedPass = 0xffffffffu;
+    bool                        m_fastValid = false;
+    uint8_t                     m_lastMode = 0xffu;
+    int8_t                      m_lastHeadlightProjects = -1;
+    bool                        m_carEnvNonZero = false;
+    bool                        m_carEnvValid = false;
     bool                        m_skyProcedural = false;
+    bool                        m_isScreenEffect = false;
+    bool                        m_carReflectActive = false;
+    float                       m_carEyeDistSq = 0.0f;
     mutable FxName m_nameKind = FxNameUnknown;
+    NameCacheSlot               m_nameCache[64];
     std::vector<std::pair<reg32, int>> m_nameIndices;       // param() cache for name handles
     mutable std::vector<std::pair<const char*, int>> m_literalIndices;     // literalIndex cache   // IDI_SKY_FX technique 0 open: csky programs
     uint8_t                     m_diffuseStage = 1;     // car family: stage of DIFFUSEMAP_SAMPLER in the open pass
+    int8_t                      m_envStage = -1;        // IDI_CAR_FX: stage of ENVIROMAP_SAMPLER in the open pass
+    static uint32_t             s_sharedNonWvpGen;
 
 private:
     Object*                     m_device;
@@ -585,6 +759,7 @@ private:
 
 std::vector<FxEffect*> FxEffect::s_all;
 uint32_t FxEffect::s_generation = 0;
+uint32_t FxEffect::s_sharedNonWvpGen = 1;
 
 namespace
 {
@@ -687,7 +862,42 @@ bool FxEffect::parse(const uint8_t* blob, size_t size)
         else if (usage == 1)
             o.param = std::string(reinterpret_cast<const char*>(data.data()), data.size()).c_str();
     }
+    if (r.ok)
+        cacheParamIndices();
     return r.ok;
+}
+
+void FxEffect::cacheParamIndices()
+{
+    m_nameKind = m_name == "IDI_SKY_FX" ? FxNameSky : m_name == "IDI_WORLDREFLECT_FX" ? FxNameWorldReflect
+               : m_name == "IDI_WORLDPRELIT_FX" ? FxNameWorldPrelit : FxNameOther;
+    m_isScreenEffect = (m_name == "IDI_SCREENEFFECT_FX");
+    m_idx.wvp = int16_t(paramIndex("WorldViewProj"));
+    m_idx.texOffset = int16_t(paramIndex("cvTextureOffset"));
+    m_idx.powerBrightness = int16_t(paramIndex("cvVertexPowerBrightness"));
+    m_idx.skyFogFalloff = int16_t(paramIndex("cfSkyFogFalloff"));
+    m_idx.fogColour = int16_t(paramIndex("cvFogColour"));
+    m_idx.localEyePos = int16_t(paramIndex("cvLocalEyePos"));
+    m_idx.timeTicker = int16_t(paramIndex("cfTimeTicker"));
+    m_idx.worldView = int16_t(paramIndex("cmWorldView"));
+    m_idx.ambientColour = int16_t(paramIndex("ambient_colour"));
+    m_idx.blendMatrices = int16_t(paramIndex("camBlendMatrices"));
+    m_idx.pcaX = int16_t(paramIndex("cavPcaWeightsX"));
+    m_idx.pcaY = int16_t(paramIndex("cavPcaWeightsY"));
+    m_idx.pcaZ = int16_t(paramIndex("cavPcaWeightsZ"));
+    m_idx.harmonic = int16_t(paramIndex("cavHarmonicCoeff"));
+    m_idx.diffuseMin = int16_t(paramIndex("cvDiffuseMin"));
+    m_idx.diffuseRange = int16_t(paramIndex("cvDiffuseRange"));
+    m_idx.powers = int16_t(paramIndex("cvPowers"));
+    m_idx.clampAndScales = int16_t(paramIndex("cvClampAndScales"));
+    m_idx.vinylScales = int16_t(paramIndex("cvVinylScales"));
+    m_idx.flakes = int16_t(paramIndex("cvFlakes"));
+    m_idx.envmapMin = int16_t(paramIndex("cvEnvmapMin"));
+    m_idx.envmapRange = int16_t(paramIndex("cvEnvmapRange"));
+    m_idx.headlightWvp = int16_t(paramIndex("cmHeadlight1WVP"));
+    m_idx.headlightScale = int16_t(paramIndex("headlight_colour_scale"));
+    if (m_idx.wvp >= 0)
+        m_params[size_t(m_idx.wvp)].isWvp = true;
 }
 
 void FxEffect::describe() const
@@ -1082,7 +1292,12 @@ reg32 SetFloat(FxEffect& fx, const x86::CPU& cpu)
     FxParam* p = fx.param(arg(cpu, 1));
     if (!p)
         return D3DERR_INVALIDCALL;
-    putFloat(*p, 0, asFloat(arg(cpu, 2)));
+    const reg32 bits = arg(cpu, 2);
+    std::vector<uint8_t>& v = p->v();
+    if (__builtin_expect(p->t.type == TypeFloat && v.size() >= 4, 1))
+        memcpy(v.data(), &bits, 4);
+    else
+        putFloat(*p, 0, asFloat(bits));
     fx.shareParam(*p);
     return D3D_OK;
 }
@@ -1149,8 +1364,22 @@ reg32 SetVector(FxEffect& fx, const x86::CPU& cpu)
     const reg32 data = arg(cpu, 2);
     if (!p || !data)
         return D3DERR_INVALIDCALL;
-    for (uint32_t i = 0; i < 4; ++i)
-        putFloat(*p, i, asFloat(ld(data + 4 * i)));
+    std::vector<uint8_t>& v = p->v();
+    if (__builtin_expect(p->t.type == TypeFloat, 1))
+    {
+        const size_t n = v.size() < 16 ? v.size() : 16;
+        if (n)
+        {
+            if (memcmp(v.data(), g_guestBase + data, n) == 0)
+                return D3D_OK;
+            memcpy(v.data(), g_guestBase + data, n);
+        }
+    }
+    else
+    {
+        for (uint32_t i = 0; i < 4; ++i)
+            putFloat(*p, i, asFloat(ld(data + 4 * i)));
+    }
     fx.shareParam(*p);
     return D3D_OK;
 }
@@ -1179,9 +1408,23 @@ reg32 SetVectorArray(FxEffect& fx, const x86::CPU& cpu)
     const reg32 data = arg(cpu, 2), count = arg(cpu, 3);
     if (!data)
         return D3DERR_INVALIDCALL;
-    for (uint32_t v = 0; v < count; ++v)
-        for (uint32_t c = 0; c < width; ++c)
-            putFloat(*p, v * width + c, asFloat(ld(data + 16 * v + 4 * c)));
+    std::vector<uint8_t>& dst = p->v();
+    if (__builtin_expect(p->t.type == TypeFloat && width == 4, 1))
+    {
+        const size_t n = std::min<size_t>(size_t(count) * 16, dst.size());
+        if (n)
+        {
+            if (memcmp(dst.data(), g_guestBase + data, n) == 0)
+                return D3D_OK;
+            memcpy(dst.data(), g_guestBase + data, n);
+        }
+    }
+    else
+    {
+        for (uint32_t v = 0; v < count; ++v)
+            for (uint32_t c = 0; c < width; ++c)
+                putFloat(*p, v * width + c, asFloat(ld(data + 16 * v + 4 * c)));
+    }
     fx.shareParam(*p);
     return D3D_OK;
 }
@@ -1251,6 +1494,19 @@ reg32 setMatrices(FxEffect& fx, const x86::CPU& cpu, bool array, bool pointers, 
     const reg32 data = arg(cpu, 2), count = array ? arg(cpu, 3) : 1;
     if (!p || !data)
         return D3DERR_INVALIDCALL;
+    if (__builtin_expect(!array && !pointers && !transpose && p->t.type == TypeFloat
+                         && (p->t.rows == 4 || p->t.rows == 0) && (p->t.cols == 4 || p->t.cols == 0), 1))
+    {
+        std::vector<uint8_t>& v = p->v();
+        if (__builtin_expect(v.size() >= 64, 1))
+        {
+            if (memcmp(v.data(), g_guestBase + data, 64) == 0)
+                return D3D_OK;
+            memcpy(v.data(), g_guestBase + data, 64);
+            fx.shareParam(*p);
+            return D3D_OK;
+        }
+    }
     for (uint32_t i = 0; i < count; ++i)
         putMatrix(*p, i, pointers ? ld(data + 4 * i) : data + 64 * i, transpose);
     fx.shareParam(*p);
@@ -1452,33 +1708,6 @@ FxParam* namedParam(FxEffect& fx, const FxState& s)
     return i >= 0 ? &fx.m_params[size_t(i)] : nullptr;
 }
 
-void applyState(FxEffect& fx, Device& device, x86::CPU& cpu, const FxState& s, uint32_t stage)
-{
-    if (s.t.cls == ClassObject || s.value.size() < 4)
-        return;
-    if (!s.preshader.empty())
-    {
-        D3D_LOG_ONCE("d3dx9: pass states computed by preshaders are not evaluated yet");
-        return;
-    }
-    uint32_t v;
-    memcpy(&v, s.value.data(), 4);
-    if (s.op < 103)
-        device.SetRenderState(s_fxApp, cpu, FxRenderState[s.op], v);
-    else if (s.op < 121)
-    {
-        if (s.index < 8)
-            device.SetTextureStageState(s_fxApp, cpu, s.index, FxStageState[s.op - 103], v);
-    }
-    else if (s.op >= FxOpSamplerFirst && s.op <= FxOpSamplerLast)
-    {
-        const uint32_t to = stage != 0xffffffff ? stage : s.index;
-        if (to < 16)
-            device.SetSamplerState(s_fxApp, cpu, to, s.op - FxOpSamplerFirst + 1, v);
-    }
-    RC_USE(fx);
-}
-
 }
 
 const char* g_fxPassName = nullptr;
@@ -1507,6 +1736,14 @@ void applyFamily(FxEffect& fx, Device& device)
     g_fxPassTechnique = fx.m_technique < fx.m_techniques.size() ? fx.m_techniques[fx.m_technique].name.c_str() : "?";
     if (fx.family() == FamilyNone || fx.block() == NoBlock)
     {
+        static pf::LazyBool s_skipScreenBlur_setting;
+        const bool s_skipScreenBlur = s_skipScreenBlur_setting.get("skip_screen_blur", true);
+        if (s_skipScreenBlur && fx.m_isScreenEffect && fx.m_technique < 6)
+        {
+            device.setSkipOffscreenDraws(true);
+            D3D_LOG_ONCE("d3dx9: offscreen IDI_SCREENEFFECT_FX blur/downscale passes skipped (setting skip_screen_blur)");
+            return;
+        }
         logStandIn(fx);
         return;
     }
@@ -1520,9 +1757,8 @@ void applyFamily(FxEffect& fx, Device& device)
     const uint16_t id = fx.block();
     if (fx.family() == FamilyMask)
     {
-        float m[16];
-        fx.floatsOf("WorldViewProj", m, 16);
-        carbonBlockStore(d, id, CarbonWvp, m, 16);
+        float s16[16];
+        carbonBlockStore(d, id, CarbonWvp, fx.floatsPtr(fx.m_idx.wvp, 16, s16), 16);
         device.setEffectPass(&fx);
         D3D_LOG_ONCE("d3dx9: Carbon FE mask effect draws with cmask_v / cmask_f");
         return;
@@ -1535,18 +1771,45 @@ void applyFamily(FxEffect& fx, Device& device)
     fx.m_skyProcedural = kind == FxNameSky && fx.m_technique == 0 && carbonSky;
     if (fx.m_skyProcedural)
     {
-        float wvp[16], falloff[4], fog[4], pb[4], eye[4], time[4] = { 0, 0, 0, 0 };
-        fx.floatsOf("WorldViewProj", wvp, 16);
-        fx.floatsOf("cfSkyFogFalloff", falloff, 4);
-        fx.floatsOf("cvFogColour", fog, 4);
-        fx.floatsOf("cvVertexPowerBrightness", pb, 4);
-        fx.floatsOf("cvLocalEyePos", eye, 3);
-        eye[3] = 1.0f;
-        fx.floatsOf("cfTimeTicker", time, 1);
-        carbonBlockStore(d, id, CarbonWvp, wvp, 16);
+        const uint8_t skyMode = uint8_t(1u | (inFrontend() ? 2u : 0u));
+        if (skyMode != fx.m_lastMode)
+        {
+            memset(fx.m_slotRev, 0, sizeof(fx.m_slotRev));
+            fx.m_lastMode = skyMode;
+        }
+        static pf::LazyFloat s_skyBrightness_setting;
+        const float s_skyBrightness = s_skyBrightness_setting.get("sky_brightness", 1.75f, 0.1001f, 16.0f);
+        static pf::LazyFloat s_skyFogScale_setting;
+        const float s_skyFogScale = s_skyFogScale_setting.get("sky_fog_scale", 0.32f, 0.0f, 4.0f);
+        float s16[16], s4[4], falloff[4], fog[4], skyPb[4], eye[4] = { 0, 0, 0, 1 }, time[4] = { 0, 0, 0, 0 };
+        carbonBlockStore(d, id, CarbonWvp, fx.floatsPtr(fx.m_idx.wvp, 16, s16), 16);
+        const float* rawFalloff = fx.floatsPtr(fx.m_idx.skyFogFalloff, 4, s4);
+        falloff[0] = rawFalloff[0];
+        falloff[1] = rawFalloff[1] - 250.0f;    // keep the moon clear of thick horizon haze without lifting the night sky
+        falloff[2] = rawFalloff[2];
+        falloff[3] = rawFalloff[3];
         carbonBlockStore(d, id, CarbonTextureOffset, falloff, 4);
+        const float* rawFog = fx.floatsPtr(fx.m_idx.fogColour, 4, s4);
+        fog[0] = rawFog[0] * s_skyFogScale;
+        fog[1] = rawFog[1] * s_skyFogScale;
+        fog[2] = rawFog[2] * s_skyFogScale;
+        fog[3] = rawFog[3];
         carbonBlockStore(d, id, CarbonFragmentScale, fog, 4);
-        carbonBlockStore(d, id, CarbonPowerBrightness, pb, 4);
+        const float* rawPb = fx.floatsPtr(fx.m_idx.powerBrightness, 4, s4);
+        skyPb[0] = rawPb[0];
+        skyPb[1] = rawPb[1] * s_skyBrightness;  // dark night sky with crisp moon + subtle clouds
+        skyPb[2] = rawPb[2];
+        skyPb[3] = rawPb[3];
+        carbonBlockStore(d, id, CarbonPowerBrightness, skyPb, 4);
+        const float* ep = fx.floatsPtr(fx.m_idx.localEyePos, 3, eye);
+        if (ep != eye)
+        {
+            eye[0] = ep[0];
+            eye[1] = ep[1];
+            eye[2] = ep[2];
+        }
+        eye[3] = 1.0f;
+        time[0] = fx.floatsPtr(fx.m_idx.timeTicker, 1, time)[0];
         carbonBlockStore(d, id, CarbonLocalEyePos, eye, 4);
         carbonBlockStore(d, id, CarbonDiffuseMin, time, 4);
         device.setEffectPass(&fx);
@@ -1556,7 +1819,7 @@ void applyFamily(FxEffect& fx, Device& device)
     if (fx.family() == FamilyParticle)
     {
         // Techniques 0-2 (fuzzz, no_fuzzz): particles; 5-6: flares; 3-4 (streak_flares: motion streaks drawn with
-        // the previous frame matrix too) keep the fixed-function stand-in.
+        // cmWorldViewProj + cmPrevWorldViewProj, broken in fixed-function stand-in) are skipped cleanly.
         int kind = 0;
         if (fx.m_technique < fx.m_techniques.size())
         {
@@ -1566,26 +1829,34 @@ void applyFamily(FxEffect& fx, Device& device)
             kind = t.particleKind;
         }
         if (kind == 2)
+        {
+            device.setSkipDraws(true);
             return;
+        }
         const bool flare = kind == 1;
-        float wvp[16], worldView[16], offset[4] = { 0, 0, 0, 0 }, mode[4] = { 0, 0, 0, 0 };
-        float ambient[4] = { 1, 1, 1, 1 };
-        fx.floatsOf("WorldViewProj", wvp, 16);
-        fx.floatsOf("cmWorldView", worldView, 16);
+        float s16[16], s4[4], mode[4] = { flare ? 1.0e9f : 0.65f, flare ? 1.85f : 2.0f, 0.0f, 0.0f };
+        float ambient[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        carbonBlockStore(d, id, CarbonWvp, fx.floatsPtr(fx.m_idx.wvp, 16, s16), 16);
+        carbonBlockStore(d, id, CarbonWorldView, fx.floatsPtr(fx.m_idx.worldView, 16, s16), 16);
         if (!flare)
         {
-            fx.floatsOf("cvTextureOffset", offset, 4);
-            fx.floatsOf("ambient_colour", ambient, 3);
-            // ps_1_1 constant registers hold [-1, 1].
-            for (int i = 0; i < 3; ++i)
-                ambient[i] = ambient[i] < -1.0f ? -1.0f : ambient[i] > 1.0f ? 1.0f : ambient[i];
-            ambient[3] = 1.0f;
+            carbonBlockStore(d, id, CarbonTextureOffset, fx.floatsPtr(fx.m_idx.texOffset, 4, s4), 4);
+            if (fx.m_idx.ambientColour >= 0)
+            {
+                const float* ap = fx.floatsPtr(fx.m_idx.ambientColour, 3, ambient);
+                // ps_1_1 constant registers hold [-1, 1].
+                for (int i = 0; i < 3; ++i)
+                    ambient[i] = ap[i] < -1.0f ? -1.0f : ap[i] > 1.0f ? 1.0f : ap[i];
+                ambient[3] = 1.0f;
+            }
+            else
+            {
+                ambient[0] = ambient[1] = ambient[2] = 0.0f;
+                ambient[3] = 1.0f;
+            }
         }
-        mode[0] = flare ? 1.0e9f : 0.65f;
-        mode[1] = flare ? 1.0f : 2.0f;
-        carbonBlockStore(d, id, CarbonWvp, wvp, 16);
-        carbonBlockStore(d, id, CarbonWorldView, worldView, 16);
-        carbonBlockStore(d, id, CarbonTextureOffset, offset, 4);
+        else
+            carbonBlockStore(d, id, CarbonTextureOffset, s_zeroFloats, 4);
         carbonBlockStore(d, id, CarbonPowerBrightness, mode, 4);
         carbonBlockStore(d, id, CarbonFragmentScale, ambient, 4);
         device.setEffectPass(&fx);
@@ -1594,19 +1865,12 @@ void applyFamily(FxEffect& fx, Device& device)
     }
     if (fx.family() == FamilyUcap)
     {
-        float wvp[16], bones[256], pca[32];
-        fx.floatsOf("WorldViewProj", wvp, 16);
-        fx.floatsOf("camBlendMatrices", bones, 256);
-        carbonBlockStore(d, id, CarbonWvp, wvp, 16);
-        carbonBlockStore(d, id, CarbonBones, bones, 256);
-        struct { const char* name; CarbonSlot slot; } const sets[] = {
-            { "cavPcaWeightsX", CarbonPcaX }, { "cavPcaWeightsY", CarbonPcaY }, { "cavPcaWeightsZ", CarbonPcaZ } };
-        for (const auto& s : sets)
-        {
-            memset(pca, 0, sizeof(pca));
-            fx.floatsOf(s.name, pca, 32);
-            carbonBlockStore(d, id, s.slot, pca, 32);
-        }
+        float s256[256];
+        carbonBlockStore(d, id, CarbonWvp, fx.floatsPtr(fx.m_idx.wvp, 16, s256), 16);
+        carbonBlockStore(d, id, CarbonBones, fx.floatsPtr(fx.m_idx.blendMatrices, 256, s256), 256);
+        carbonBlockStore(d, id, CarbonPcaX, fx.floatsPtr(fx.m_idx.pcaX, 32, s256), 32);
+        carbonBlockStore(d, id, CarbonPcaY, fx.floatsPtr(fx.m_idx.pcaY, 32, s256), 32);
+        carbonBlockStore(d, id, CarbonPcaZ, fx.floatsPtr(fx.m_idx.pcaZ, 32, s256), 32);
         device.setEffectPass(&fx);
         D3D_LOG_ONCE("d3dx9: Carbon UCAP faces (IDI_UCAP_FX) draw with cucap_v / world_f (setting carbon_bones)");
         return;
@@ -1614,112 +1878,336 @@ void applyFamily(FxEffect& fx, Device& device)
     if (fx.family() == FamilyBone)
     {
         // IDI_WORLDBONE_FX: WorldViewProj and camBlendMatrices (16 matrices, rows as stored: worldbone_v's bone() is
-        // the vs's dp4 against the blended matrix). Colour 0.5 (harmonic[0] = 0.5, diffuse min 1 with alpha 0.5,
-        // range 0) so world_f's texture * colour * 2 gives the texture: what technique 1 (ps_1_1: mov r0, t0) draws.
-        float wvp[16], bones[256], eye[4] = { 0, 0, 0, 1 }, harmonic[40] = {};
-        const float min[4] = { 1.0f, 1.0f, 1.0f, 0.5f }, range[4] = { 0, 0, 0, 0 };
-        harmonic[0] = harmonic[1] = harmonic[2] = harmonic[3] = 0.5f;
-        fx.floatsOf("WorldViewProj", wvp, 16);
-        fx.floatsOf("camBlendMatrices", bones, 256);
-        fx.floatsOf("cvLocalEyePos", eye, 3);
-        carbonBlockStore(d, id, CarbonWvp, wvp, 16);
-        carbonBlockStore(d, id, CarbonBones, bones, 256);
+        // the vs's dp4 against the blended matrix). Scale ambient from 0.5 (fullbright) by bone_brightness with gentle
+        // view-angle shading so crew/drivers inside dark cars at night are naturally lit rather than glowing.
+        static bool s_boneReady = false;
+        static float s_boneHarmonic[40] = {};
+        if (__builtin_expect(!s_boneReady, 0))
+        {
+            const float b = pf::Config::getFloat("bone_brightness", 0.58f, 0.1001f, 2.0f);
+            s_boneHarmonic[0] = s_boneHarmonic[1] = s_boneHarmonic[2] = 0.5f * b;
+            s_boneHarmonic[3] = 0.5f;
+            s_boneReady = true;
+        }
+        static const float s_boneMin[4] = { 0.85f, 0.85f, 0.85f, 0.5f };
+        static const float s_boneRange[4] = { 0.25f, 0.25f, 0.25f, 0.0f };
+        float s256[256], eye[4] = { 0, 0, 0, 1 };
+        const float* ep = fx.floatsPtr(fx.m_idx.localEyePos, 3, eye);
+        if (ep != eye)
+        {
+            eye[0] = ep[0];
+            eye[1] = ep[1];
+            eye[2] = ep[2];
+        }
+        eye[3] = 1.0f;
+        carbonBlockStore(d, id, CarbonWvp, fx.floatsPtr(fx.m_idx.wvp, 16, s256), 16);
+        carbonBlockStore(d, id, CarbonBones, fx.floatsPtr(fx.m_idx.blendMatrices, 256, s256), 256);
         carbonBlockStore(d, id, CarbonLocalEyePos, eye, 4);
-        carbonBlockStore(d, id, CarbonHarmonic, harmonic, 40);
-        carbonBlockStore(d, id, CarbonPowerBrightness, min, 4);     // PDiffuseMin
-        carbonBlockStore(d, id, CarbonFragmentScale, range, 4);     // PDiffuseRange
+        carbonBlockStore(d, id, CarbonHarmonic, s_boneHarmonic, 40);
+        carbonBlockStore(d, id, CarbonPowerBrightness, s_boneMin, 4);     // PDiffuseMin
+        carbonBlockStore(d, id, CarbonFragmentScale, s_boneRange, 4);     // PDiffuseRange
         device.setEffectPass(&fx);
         D3D_LOG_ONCE("d3dx9: Carbon skinned meshes (IDI_WORLDBONE_FX) draw with worldbone_v / world_f (setting carbon_bones)");
         return;
     }
     if (fx.family() == FamilyCar)
     {
+        const bool fe = inFrontend();
+        const uint8_t carMode = fe ? 1u : 0u;
+        if (__builtin_expect(fx.m_fastValid && fx.m_lastMode == carMode
+                             && fx.m_lastAppliedTech == fx.m_technique && fx.m_lastAppliedPass == fx.m_pass
+                             && fx.m_lastLocalGen == fx.m_localNonWvpGen && fx.m_lastSharedGen == FxEffect::s_sharedNonWvpGen, 1))
+        {
+            const uint32_t rev = fx.paramRev(fx.m_idx.wvp);
+            if (fx.m_slotRev[CarbonWvp] != rev)
+            {
+                fx.m_slotRev[CarbonWvp] = rev;
+                float s16[16];
+                carbonBlockStore(d, id, CarbonWvp, fx.floatsPtr(fx.m_idx.wvp, 16, s16), 16);
+            }
+            device.setEffectPass(&fx);
+            return;
+        }
+        static pf::LazyFloat s_carBrightness_setting;
+        const float s_carBrightness = s_carBrightness_setting.get("car_brightness", 1.20f, 0.1001f, 4.0f);
+        static pf::LazyFloat s_feSceneBrightness_setting;
+        const float s_feSceneBrightness = s_feSceneBrightness_setting.get("fe_scene_brightness", 1.35f, 0.1001f, 4.0f);
+        const float carBright = fe ? s_carBrightness * s_feSceneBrightness : s_carBrightness;
+        if (__builtin_expect(carMode != fx.m_lastMode, 0))
+        {
+            memset(fx.m_slotRev, 0, sizeof(fx.m_slotRev));
+            fx.m_lastMode = carMode;
+        }
         fx.m_diffuseStage = 1;
+        fx.m_envStage = -1;
         if (fx.m_technique < fx.m_techniques.size() && fx.m_pass < fx.m_techniques[fx.m_technique].passes.size())
         {
             FxPass& pass = fx.m_techniques[fx.m_technique].passes[fx.m_pass];
-            if (pass.diffuseStage < 0 || !pass.samplersParsed)
+            if (pass.diffuseStage < 0 || pass.envStage < -1 || !pass.samplersParsed)
             {
+                const bool isCarBodyFx = (fx.name() == "IDI_CAR_FX");
                 uint8_t stage = 1;
+                int8_t envStage = -1;
                 for (const std::pair<uint32_t, std::string>& s : pass.samplers)
+                {
                     if (s.second == "DIFFUSEMAP_SAMPLER" && s.first < render::MaxSamplers)
                         stage = uint8_t(s.first);
+                    if (isCarBodyFx && s.second == "ENVIROMAP_SAMPLER" && s.first < render::MaxSamplers)
+                        envStage = int8_t(s.first);
+                }
                 if (pass.samplersParsed)
+                {
                     pass.diffuseStage = int8_t(stage);
+                    pass.envStage = envStage;
+                }
                 fx.m_diffuseStage = stage;
+                fx.m_envStage = envStage;
             }
             else
+            {
                 fx.m_diffuseStage = uint8_t(pass.diffuseStage);
+                fx.m_envStage = pass.envStage;
+            }
         }
-        float m[40];
-        struct { const char* name; CarbonSlot slot; uint32_t n; } const params[] = {
-            { "WorldViewProj", CarbonWvp, 16 }, { "cavHarmonicCoeff", CarbonHarmonic, 40 },
-            { "cvLocalEyePos", CarbonLocalEyePos, 4 }, { "cvDiffuseMin", CarbonDiffuseMin, 4 },
-            { "cvDiffuseRange", CarbonDiffuseRange, 4 }, { "cvPowers", CarbonPowers, 4 },
-            { "cvClampAndScales", CarbonClampAndScales, 4 }, { "cvVinylScales", CarbonVinylScales, 4 },
-            { "cvFlakes", CarbonTextureOffset, 4 } };
-        for (const auto& p : params)
+        float s40[40];
+        auto storeIfChanged = [&](CarbonSlot slot, int16_t paramIdx, uint32_t n)
         {
-            fx.floatsOf(p.name, m, p.n);
-            carbonBlockStore(d, id, p.slot, m, p.n);
+            const uint32_t rev = fx.paramRev(paramIdx);
+            if (fx.m_slotRev[slot] != rev)
+            {
+                fx.m_slotRev[slot] = rev;
+                carbonBlockStore(d, id, slot, fx.floatsPtr(paramIdx, n, s40), n);
+            }
+        };
+        storeIfChanged(CarbonWvp, fx.m_idx.wvp, 16);
+        storeIfChanged(CarbonHarmonic, fx.m_idx.harmonic, 40);
+        {
+            const uint32_t rev = fx.paramRev(fx.m_idx.localEyePos);
+            if (fx.m_slotRev[CarbonLocalEyePos] != rev)
+            {
+                fx.m_slotRev[CarbonLocalEyePos] = rev;
+                float eye[4] = { 0, 0, 0, 1 };
+                const float* ep = fx.floatsPtr(fx.m_idx.localEyePos, 3, eye);
+                if (ep != eye)
+                {
+                    eye[0] = ep[0];
+                    eye[1] = ep[1];
+                    eye[2] = ep[2];
+                }
+                eye[3] = 1.0f;
+                fx.m_carEyeDistSq = eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2];
+                carbonBlockStore(d, id, CarbonLocalEyePos, eye, 4);
+            }
         }
+        {
+            const uint32_t rev = fx.paramRev(fx.m_idx.diffuseMin);
+            if (fx.m_slotRev[CarbonDiffuseMin] != rev)
+            {
+                fx.m_slotRev[CarbonDiffuseMin] = rev;
+                float diffMin[4];
+                const float* rawDiffMin = fx.floatsPtr(fx.m_idx.diffuseMin, 4, diffMin);
+                diffMin[0] = rawDiffMin[0] * carBright;
+                diffMin[1] = rawDiffMin[1] * carBright;
+                diffMin[2] = rawDiffMin[2] * carBright;
+                diffMin[3] = rawDiffMin[3];
+                carbonBlockStore(d, id, CarbonDiffuseMin, diffMin, 4);
+            }
+        }
+        {
+            const uint32_t rev = fx.paramRev(fx.m_idx.diffuseRange);
+            if (fx.m_slotRev[CarbonDiffuseRange] != rev)
+            {
+                fx.m_slotRev[CarbonDiffuseRange] = rev;
+                float diffRange[4];
+                const float* rawDiffRange = fx.floatsPtr(fx.m_idx.diffuseRange, 4, diffRange);
+                diffRange[0] = rawDiffRange[0] * carBright;
+                diffRange[1] = rawDiffRange[1] * carBright;
+                diffRange[2] = rawDiffRange[2] * carBright;
+                diffRange[3] = rawDiffRange[3];
+                carbonBlockStore(d, id, CarbonDiffuseRange, diffRange, 4);
+            }
+        }
+        storeIfChanged(CarbonPowers, fx.m_idx.powers, 4);
+        storeIfChanged(CarbonClampAndScales, fx.m_idx.clampAndScales, 4);
+        storeIfChanged(CarbonVinylScales, fx.m_idx.vinylScales, 4);
+        {
+            const uint32_t rev = fx.paramRev(fx.m_idx.flakes);
+            if (fx.m_slotRev[CarbonTextureOffset] != rev)
+            {
+                fx.m_slotRev[CarbonTextureOffset] = rev;
+                float flakes[4];
+                const float* rawFlakes = fx.floatsPtr(fx.m_idx.flakes, 4, flakes);
+                flakes[0] = rawFlakes[0];
+                flakes[1] = rawFlakes[1];
+                flakes[2] = rawFlakes[2] * carBright;
+                flakes[3] = rawFlakes[3] * carBright;
+                carbonBlockStore(d, id, CarbonTextureOffset, flakes, 4);
+            }
+        }
+        fx.m_carReflectActive = false;
+        if (fx.m_envStage >= 0)
+        {
+            // Setting car_reflect_dist (metres, default 22.0; 0 = unlimited): skip cube reflections on
+            // distant opponent/traffic cars while keeping full reflections on the player car and garage showcase.
+            static pf::LazyFloat s_carReflectDist_setting;
+            const float reflectDist = s_carReflectDist_setting.get("car_reflect_dist", 22.0f, 0.0f, 10000.0f);
+            if (reflectDist <= 0.0f || fx.m_carEyeDistSq <= reflectDist * reflectDist)
+            {
+                const uint32_t r0 = fx.paramRev(fx.m_idx.envmapMin);
+                const uint32_t r1 = fx.paramRev(fx.m_idx.envmapRange);
+                const uint32_t r2 = fx.paramRev(fx.m_idx.clampAndScales);
+                if (!fx.m_carEnvValid || r0 != fx.m_lastEnvRev[0] || r1 != fx.m_lastEnvRev[1] || r2 != fx.m_lastEnvRev[2])
+                {
+                    fx.m_lastEnvRev[0] = r0;
+                    fx.m_lastEnvRev[1] = r1;
+                    fx.m_lastEnvRev[2] = r2;
+                    fx.m_carEnvValid = true;
+                    float envMinTmp[4], envRangeTmp[4], clampTmp[4];
+                    const float* envMin = fx.floatsPtr(fx.m_idx.envmapMin, 4, envMinTmp);
+                    const float* envRange = fx.floatsPtr(fx.m_idx.envmapRange, 4, envRangeTmp);
+                    const float* clampScales = fx.floatsPtr(fx.m_idx.clampAndScales, 4, clampTmp);
+                    const float clampY = std::max(0.0f, std::min(1.0f, clampScales[1]));
+                    const float envScale = clampY * clampScales[3];
+                    bool nonZero = false;
+                    for (int i = 0; i < 3; ++i)
+                    {
+                        const float lo = std::max(0.0f, std::min(1.0f, envMin[i]));
+                        const float hi = std::max(0.0f, std::min(1.0f, envMin[i] + envRange[i] * envScale));
+                        if (lo > 0.005f || hi > 0.005f)
+                        {
+                            nonZero = true;
+                            break;
+                        }
+                    }
+                    fx.m_carEnvNonZero = nonZero;
+                }
+                fx.m_carReflectActive = fx.m_carEnvNonZero;
+                if (fx.m_carReflectActive)
+                {
+                    storeIfChanged(CarbonWorldView, fx.m_idx.worldView, 16);
+                    storeIfChanged(CarbonPowerBrightness, fx.m_idx.envmapMin, 4);
+                    storeIfChanged(CarbonFragmentScale, fx.m_idx.envmapRange, 4);
+                }
+            }
+        }
+        fx.m_lastLocalGen = fx.m_localNonWvpGen;
+        fx.m_lastSharedGen = FxEffect::s_sharedNonWvpGen;
+        fx.m_lastAppliedTech = fx.m_technique;
+        fx.m_lastAppliedPass = fx.m_pass;
+        fx.m_fastValid = (fx.m_technique < fx.m_techniques.size()
+                          && fx.m_pass < fx.m_techniques[fx.m_technique].passes.size()
+                          && fx.m_techniques[fx.m_technique].passes[fx.m_pass].samplersParsed);
         device.setEffectPass(&fx);
-        D3D_LOG_ONCE("d3dx9: Carbon car effect draws with ccar_v / ccar_f");
+        D3D_LOG_ONCE("d3dx9: Carbon car effect draws with ccar_v / ccar_f (+ cube reflections)");
         return;
     }
-    float wvp[16], offset[4], pb[4], scale[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
-    fx.floatsOf("WorldViewProj", wvp, 16);
-    fx.floatsOf("cvTextureOffset", offset, 4);
-    if (!fx.floatsOf("cvVertexPowerBrightness", pb, 4))
+    static const float s_scaleOne[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+    static const float s_scaleTwo[4] = { 2.0f, 0.0f, 0.0f, 0.0f };
+    const bool feWorld = inFrontend();
+    const uint8_t worldMode = feWorld ? 2u : 0u;
+    if (__builtin_expect(fx.m_fastValid && fx.m_lastMode == worldMode
+                         && fx.m_lastAppliedTech == fx.m_technique && fx.m_lastAppliedPass == fx.m_pass
+                         && fx.m_lastLocalGen == fx.m_localNonWvpGen && fx.m_lastSharedGen == FxEffect::s_sharedNonWvpGen, 1))
     {
-        // IDI_WORLDREFLECT_FX (vs_3_0): pow(colour, 1.3) * 2; IDI_WORLDPRELIT_FX: colour, then mul_x2.
-        const bool reflect = kind == FxNameWorldReflect;
-        pb[0] = reflect ? 1.3f : 1.0f;
-        pb[1] = reflect ? 2.0f : 1.0f;
-        pb[2] = pb[3] = 0.0f;
-        if (kind == FxNameWorldPrelit)
-            scale[0] = 2.0f;
-        // IDI_SKY_FX (vs_1_1): colour = (vertex rgb, 0.5).
-        if (kind == FxNameSky)
+        const uint32_t rev = fx.paramRev(fx.m_idx.wvp);
+        if (fx.m_slotRev[CarbonWvp] != rev)
         {
-            pb[2] = 1.0f;
-            pb[3] = 0.5f;
+            fx.m_slotRev[CarbonWvp] = rev;
+            float s16[16];
+            carbonBlockStore(d, id, CarbonWvp, fx.floatsPtr(fx.m_idx.wvp, 16, s16), 16);
+        }
+        device.setEffectPass(&fx);
+        return;
+    }
+    static pf::LazyFloat s_worldBrightness_setting;
+    const float s_worldBrightness = s_worldBrightness_setting.get("world_brightness", 1.80f, 0.1001f, 8.0f);
+    static pf::LazyFloat s_feWorldBrightness_setting;
+    const float s_feWorldBrightness = s_feWorldBrightness_setting.get("fe_scene_brightness", 1.35f, 0.1001f, 4.0f);
+    const float feMult = feWorld ? s_feWorldBrightness : 1.0f;
+    if (__builtin_expect(worldMode != fx.m_lastMode, 0))
+    {
+        memset(fx.m_slotRev, 0, sizeof(fx.m_slotRev));
+        fx.m_lastMode = worldMode;
+        fx.m_lastHeadlightProjects = -1;
+    }
+    float s16[16], s4a[4], s4b[4];
+    {
+        const uint32_t rev = fx.paramRev(fx.m_idx.wvp);
+        if (fx.m_slotRev[CarbonWvp] != rev)
+        {
+            fx.m_slotRev[CarbonWvp] = rev;
+            carbonBlockStore(d, id, CarbonWvp, fx.floatsPtr(fx.m_idx.wvp, 16, s16), 16);
         }
     }
-    // Setting debug_texoffset (diagnostic): every 2000 world commits, how many had a nonzero cvTextureOffset and
-    // the last such value with its effect / technique (sliding road and building textures after a camera change).
     static pf::LazyBool s_debugOffset_setting;
     const bool s_debugOffset = s_debugOffset_setting.get("debug_texoffset", false);
-    if (s_debugOffset)
     {
-        static uint32_t s_commits = 0, s_nonzero = 0;
-        static float s_last[4] = {};
-        static const char* s_lastName = "";
-        static uint32_t s_lastTechnique = 0;
-        ++s_commits;
-        if (offset[0] != 0.0f || offset[1] != 0.0f)
+        const uint32_t rev = fx.paramRev(fx.m_idx.texOffset);
+        if (fx.m_slotRev[CarbonTextureOffset] != rev || __builtin_expect(s_debugOffset, 0))
         {
-            ++s_nonzero;
-            memcpy(s_last, offset, sizeof(s_last));
-            s_lastName = fx.name().c_str();
-            s_lastTechnique = fx.m_technique;
-        }
-        if (s_commits >= 2000)
-        {
-            pf::logInfo("debug_texoffset: %u of %u world commits with a texture offset, last %s t%u (%g, %g, %g, %g)",
-                        s_nonzero, s_commits, s_lastName, s_lastTechnique, double(s_last[0]), double(s_last[1]),
-                        double(s_last[2]), double(s_last[3]));
-            s_commits = s_nonzero = 0;
+            fx.m_slotRev[CarbonTextureOffset] = rev;
+            const float* offset = fx.floatsPtr(fx.m_idx.texOffset, 4, s4a);
+            if (__builtin_expect(s_debugOffset, 0))
+            {
+                static uint32_t s_commits = 0, s_nonzero = 0;
+                static float s_last[4] = {};
+                static const char* s_lastName = "";
+                static uint32_t s_lastTechnique = 0;
+                ++s_commits;
+                if (offset[0] != 0.0f || offset[1] != 0.0f)
+                {
+                    ++s_nonzero;
+                    memcpy(s_last, offset, sizeof(s_last));
+                    s_lastName = fx.name().c_str();
+                    s_lastTechnique = fx.m_technique;
+                }
+                if (s_commits >= 2000)
+                {
+                    pf::logInfo("debug_texoffset: %u of %u world commits with a texture offset, last %s t%u (%g, %g, %g, %g)",
+                                s_nonzero, s_commits, s_lastName, s_lastTechnique, double(s_last[0]), double(s_last[1]),
+                                double(s_last[2]), double(s_last[3]));
+                    s_commits = s_nonzero = 0;
+                }
+            }
+            carbonBlockStore(d, id, CarbonTextureOffset, offset, 4);
         }
     }
-    carbonBlockStore(d, id, CarbonWvp, wvp, 16);
-    carbonBlockStore(d, id, CarbonTextureOffset, offset, 4);
-    carbonBlockStore(d, id, CarbonPowerBrightness, pb, 4);
-    carbonBlockStore(d, id, CarbonFragmentScale, scale, 4);
+    // Every Carbon .fx declares shared cvVertexPowerBrightness from global.h even when its shaders ignore it:
+    // IDI_WORLDREFLECT_FX (dryroad t2/t5) hardcodes pow(colour, 1.3) * 2.0, IDI_WORLDPRELIT_FX passes colour through
+    // with mul_x2 in the pixel shader, and IDI_SKY_FX t1 passes colour with alpha 0.5. Check those before reading
+    // cvVertexPowerBrightness so streets and prelit lamps/neon are not crushed ~7x by pow(c, 2.0) * 0.6.
+    const bool constantPb = (kind == FxNameWorldReflect || kind == FxNameWorldPrelit || kind == FxNameSky || fx.m_idx.powerBrightness < 0);
+    const uint32_t pbRev = constantPb ? 1u : fx.paramRev(fx.m_idx.powerBrightness);
+    if (fx.m_slotRev[CarbonPowerBrightness] != pbRev)
+    {
+        fx.m_slotRev[CarbonPowerBrightness] = pbRev;
+        if (constantPb)
+        {
+            const bool reflect = kind == FxNameWorldReflect;
+            s4b[0] = reflect ? 1.18f : 1.0f;
+            s4b[1] = (reflect ? 2.35f : 1.0f) * (kind == FxNameSky ? 1.0f : feMult);
+            s4b[2] = kind == FxNameSky ? 1.0f : 0.0f;
+            s4b[3] = kind == FxNameSky ? 0.5f : 0.0f;
+        }
+        else
+        {
+            const float* rawPb = fx.floatsPtr(fx.m_idx.powerBrightness, 4, s4b);
+            s4b[0] = rawPb[0] > 1.0f ? (1.0f + (rawPb[0] - 1.0f) * 0.38f) : rawPb[0];
+            s4b[1] = rawPb[1] * s_worldBrightness * feMult;
+            s4b[2] = rawPb[2];
+            s4b[3] = rawPb[3];
+        }
+        carbonBlockStore(d, id, CarbonPowerBrightness, s4b, 4);
+    }
+    if (fx.m_slotRev[CarbonFragmentScale] != 1u)
+    {
+        fx.m_slotRev[CarbonFragmentScale] = 1u;
+        const float* scale = (constantPb && kind == FxNameWorldPrelit) ? s_scaleTwo : s_scaleOne;
+        carbonBlockStore(d, id, CarbonFragmentScale, scale, 4);
+    }
     // The projected headlight: the techniques the Vita preset selects (IDI_WORLD_FX / IDI_WORLDNORMALMAP_FX 3,
     // IDI_WORLDREFLECT_FX 5) add HEADLIGHT_SAMPLER_OLD (stage 1, projected by cmHeadlight1WVP) times
     // HEADLIGHT_CLIP_SAMPLER (stage 2) times headlight_colour_scale.x; cworldhl programs while the pass has them.
-    float headlightWvp[16], headlight[4] = {};
     bool projects = false;
     if (fx.m_technique < fx.m_techniques.size() && fx.m_pass < fx.m_techniques[fx.m_technique].passes.size())
     {
@@ -1734,21 +2222,54 @@ void applyFamily(FxEffect& fx, Device& device)
         else
             projects = pass.headlight != 0;
     }
-    if (projects && fx.floatsOf("cmHeadlight1WVP", headlightWvp, 16))
+    const int8_t projState = (projects && fx.m_idx.headlightWvp >= 0) ? 1 : 0;
+    if (projState != fx.m_lastHeadlightProjects)
     {
-        fx.floatsOf("headlight_colour_scale", headlight, 4);
-        carbonBlockStore(d, id, CarbonHeadlightWvp, headlightWvp, 16);
+        fx.m_lastHeadlightProjects = projState;
+        fx.m_slotRev[CarbonHeadlightWvp] = 0;
+        fx.m_slotRev[CarbonHeadlight] = 0;
+    }
+    if (projState)
+    {
         static uint32_t s_commits = 0;
         static pf::LazyInt s_every_setting;
         const uint32_t s_every = uint32_t(s_every_setting.get("debug_headlight", 0));
-        if (s_commits++ == 0 || (s_every && s_commits % s_every == 0))
-            pf::logInfo("d3dx9: headlight (%s t%u): colour scale %g, projection row 0 (%.3f %.3f %.3f %.3f)",
-                        fx.name().c_str(), unsigned(fx.m_technique), double(headlight[0]), double(headlightWvp[0]),
-                        double(headlightWvp[1]), double(headlightWvp[2]), double(headlightWvp[3]));
+        const bool logHl = __builtin_expect(s_commits++ == 0 || (s_every && s_commits % s_every == 0), 0);
+        const uint32_t hlWvpRev = fx.paramRev(fx.m_idx.headlightWvp);
+        const uint32_t hlScaleRev = fx.paramRev(fx.m_idx.headlightScale);
+        const float* headlightWvp = nullptr;
+        if (fx.m_slotRev[CarbonHeadlightWvp] != hlWvpRev || logHl)
+        {
+            fx.m_slotRev[CarbonHeadlightWvp] = hlWvpRev;
+            headlightWvp = fx.floatsPtr(fx.m_idx.headlightWvp, 16, s16);
+            carbonBlockStore(d, id, CarbonHeadlightWvp, headlightWvp, 16);
+        }
+        if (fx.m_slotRev[CarbonHeadlight] != hlScaleRev || logHl)
+        {
+            fx.m_slotRev[CarbonHeadlight] = hlScaleRev;
+            const float* rawHeadlight = fx.floatsPtr(fx.m_idx.headlightScale, 4, s4a);
+            const float headlight[4] = { rawHeadlight[0] * 1.35f, rawHeadlight[1], rawHeadlight[2], rawHeadlight[3] };
+            carbonBlockStore(d, id, CarbonHeadlight, headlight, 4);
+            if (logHl && headlightWvp)
+                pf::logInfo("d3dx9: headlight (%s t%u): colour scale %g, projection row 0 (%.3f %.3f %.3f %.3f)",
+                            fx.name().c_str(), unsigned(fx.m_technique), double(headlight[0]), double(headlightWvp[0]),
+                            double(headlightWvp[1]), double(headlightWvp[2]), double(headlightWvp[3]));
+        }
     }
-    else
-        headlight[0] = 0.0f;
-    carbonBlockStore(d, id, CarbonHeadlight, headlight, 4);
+    else if (fx.m_slotRev[CarbonHeadlight] != 1u)
+    {
+        fx.m_slotRev[CarbonHeadlight] = 1u;
+        carbonBlockStore(d, id, CarbonHeadlight, s_zeroFloats, 4);
+    }
+    static pf::LazyInt s_everyGuard_setting;
+    fx.m_lastLocalGen = fx.m_localNonWvpGen;
+    fx.m_lastSharedGen = FxEffect::s_sharedNonWvpGen;
+    fx.m_lastAppliedTech = fx.m_technique;
+    fx.m_lastAppliedPass = fx.m_pass;
+    fx.m_fastValid = (!s_debugOffset && s_everyGuard_setting.get("debug_headlight", 0) == 0
+                      && fx.m_technique < fx.m_techniques.size()
+                      && fx.m_pass < fx.m_techniques[fx.m_technique].passes.size()
+                      && fx.m_techniques[fx.m_technique].passes[fx.m_pass].samplersParsed);
     device.setEffectPass(&fx);
     D3D_LOG_ONCE("d3dx9: Carbon world effects draw with cworld_v / cworld_f (setting carbon_shaders)");
 }
@@ -1861,67 +2382,76 @@ void applyPass(FxEffect& fx, const x86::CPU& constCpu, bool full)
                 else if (s.op >= FxOpSamplerFirst && s.op <= FxOpSamplerLast && s.index < 16)
                     pass.compiled.push_back({ 2, s.op - FxOpSamplerFirst + 1, s.index, v });
             }
-            if ((s.op == FxOpSamplerTexture && s.index < 16) || (s.op == FxOpPixelShader && s.t.cls == ClassObject))
-                pass.compiled.push_back({ 3, uint32_t(k), 0, 0 });
+            if (s.op == FxOpSamplerTexture && s.index < 16)
+            {
+                if (FxParam* texture = namedParam(fx, s))
+                    pass.compiled.push_back({ 4, s.index, uint32_t(texture - fx.m_params.data()), 0 });
+            }
+            if (s.op == FxOpPixelShader && s.t.cls == ClassObject)
+            {
+                auto code = fx.m_objects.find(s.object());
+                if (code != fx.m_objects.end())
+                {
+                    if (!pass.samplersParsed)
+                    {
+                        pass.samplers = shaderSamplers(code->second.data);
+                        pass.samplerParams.clear();
+                        for (const std::pair<uint32_t, std::string>& sampler : pass.samplers)
+                            pass.samplerParams.push_back(fx.paramIndex(sampler.second));
+                        pass.samplersParsed = true;
+                    }
+                    for (size_t j = 0; j < pass.samplers.size(); ++j)
+                    {
+                        const uint32_t stage = pass.samplers[j].first;
+                        const int i = pass.samplerParams[j];
+                        if (i < 0 || stage >= 16)
+                            continue;
+                        const FxParam& p = fx.m_params[size_t(i)];
+                        uint32_t texIdx = 0xffffffffu;
+                        for (const FxState& ss : p.sampler)
+                        {
+                            if (ss.op == FxOpSamplerTexture)
+                            {
+                                if (FxParam* t = namedParam(fx, ss))
+                                    texIdx = uint32_t(t - fx.m_params.data());
+                            }
+                            else if (ss.t.cls != ClassObject && ss.value.size() >= 4)
+                            {
+                                if (!ss.preshader.empty())
+                                    D3D_LOG_ONCE("d3dx9: pass states computed by preshaders are not evaluated yet");
+                                else
+                                {
+                                    uint32_t v;
+                                    memcpy(&v, ss.value.data(), 4);
+                                    if (ss.op < 103)
+                                        pass.compiled.push_back({ 0, FxRenderState[ss.op], 0, v });
+                                    else if (ss.op < 121)
+                                    {
+                                        if (ss.index < 8)
+                                            pass.compiled.push_back({ 1, FxStageState[ss.op - 103], ss.index, v });
+                                    }
+                                    else if (ss.op >= FxOpSamplerFirst && ss.op <= FxOpSamplerLast)
+                                        pass.compiled.push_back({ 2, ss.op - FxOpSamplerFirst + 1, stage, v });
+                                }
+                            }
+                        }
+                        pass.compiled.push_back({ 4, stage, texIdx, 0 });
+                    }
+                }
+            }
         }
         pass.compiledBuilt = true;
     }
     for (const FxPass::Compiled& c : pass.compiled)
     {
         if (c.kind == 0)
-        {
             device.SetRenderState(s_fxApp, cpu, c.a, c.v);
-            continue;
-        }
-        if (c.kind == 1)
-        {
+        else if (c.kind == 1)
             device.SetTextureStageState(s_fxApp, cpu, c.b, c.a, c.v);
-            continue;
-        }
-        if (c.kind == 2)
-        {
+        else if (c.kind == 2)
             device.SetSamplerState(s_fxApp, cpu, c.b, c.a, c.v);
-            continue;
-        }
-        const FxState& s = pass.states[c.a];
-        if (s.op == FxOpSamplerTexture && s.index < 16)
-        {
-            if (FxParam* texture = namedParam(fx, s))
-                device.SetTexture(s_fxApp, cpu, s.index, texture->tex());
-        }
-        if (s.op != FxOpPixelShader || s.t.cls != ClassObject)
-            continue;
-        auto code = fx.m_objects.find(s.object());
-        if (code == fx.m_objects.end())
-            continue;
-        if (!pass.samplersParsed)
-        {
-            pass.samplers = shaderSamplers(code->second.data);
-            pass.samplerParams.clear();
-            for (const std::pair<uint32_t, std::string>& sampler : pass.samplers)
-                pass.samplerParams.push_back(fx.paramIndex(sampler.second));
-            pass.samplersParsed = true;
-        }
-        for (size_t k = 0; k < pass.samplers.size(); ++k)
-        {
-            const std::pair<uint32_t, std::string>& sampler = pass.samplers[k];
-            const int i = pass.samplerParams[k];
-            if (i < 0 || sampler.first >= 16)
-                continue;
-            FxParam& p = fx.m_params[size_t(i)];
-            Object* texture = nullptr;
-            for (const FxState& ss : p.sampler)
-            {
-                if (ss.op == FxOpSamplerTexture)
-                {
-                    if (FxParam* t = namedParam(fx, ss))
-                        texture = t->tex();
-                }
-                else
-                    applyState(fx, device, cpu, ss, sampler.first);
-            }
-            device.SetTexture(s_fxApp, cpu, sampler.first, texture);
-        }
+        else
+            device.SetTexture(s_fxApp, cpu, c.a, c.b != 0xffffffffu ? fx.m_params[c.b].tex() : nullptr);
     }
     applyFamily(fx, device);
 }
@@ -2086,6 +2616,130 @@ HRESULT createFxEffect(WinApplication* app, x86::CPU& cpu, reg32 device, reg32 r
     fx->describe();
     *effect = publish(app, fx);
     return D3D_OK;
+}
+
+FxEffect* fxLookup(x86::reg32 guest)
+{
+    Object* o = guest ? lookup(guest) : nullptr;
+    return o && o->kind() == KindFxEffect ? static_cast<FxEffect*>(o) : nullptr;
+}
+
+void fxSetMatrixDirect(FxEffect* fx, x86::reg32 handle, const float m[16])
+{
+    if (!fx || !handle)
+        return;
+    FxParam* p = fx->param(handle);
+    if (!p)
+        return;
+    std::vector<uint8_t>& v = p->v();
+    if (__builtin_expect(p->t.type == TypeFloat && (p->t.rows == 4 || p->t.rows == 0)
+                         && (p->t.cols == 4 || p->t.cols == 0) && v.size() >= 64, 1))
+    {
+        if (memcmp(v.data(), m, 64) == 0)
+            return;
+        memcpy(v.data(), m, 64);
+    }
+    else
+    {
+        const uint32_t rows = p->t.rows ? p->t.rows : 4, cols = p->t.cols ? p->t.cols : 4;
+        for (uint32_t r = 0; r < rows; ++r)
+            for (uint32_t c = 0; c < cols; ++c)
+                putFloat(*p, r * cols + c, m[r * 4 + c]);
+    }
+    fx->shareParam(*p);
+}
+
+void fxSetVectorDirect(FxEffect* fx, x86::reg32 handle, const float vec[4])
+{
+    if (!fx || !handle)
+        return;
+    FxParam* p = fx->param(handle);
+    if (!p)
+        return;
+    std::vector<uint8_t>& v = p->v();
+    if (__builtin_expect(p->t.type == TypeFloat, 1))
+    {
+        const size_t n = v.size() < 16 ? v.size() : 16;
+        if (n)
+        {
+            if (memcmp(v.data(), vec, n) == 0)
+                return;
+            memcpy(v.data(), vec, n);
+        }
+    }
+    else
+    {
+        for (uint32_t i = 0; i < 4; ++i)
+            putFloat(*p, i, vec[i]);
+    }
+    fx->shareParam(*p);
+}
+
+void fxSetVectorArrayDirect(FxEffect* fx, x86::reg32 handle, const float* vecs, uint32_t count)
+{
+    if (!fx || !handle || !vecs || !count)
+        return;
+    FxParam* p = fx->param(handle);
+    if (!p)
+        return;
+    const uint32_t width = p->t.cols ? p->t.cols : 4;
+    std::vector<uint8_t>& dst = p->v();
+    if (__builtin_expect(p->t.type == TypeFloat && width == 4, 1))
+    {
+        const size_t n = std::min<size_t>(size_t(count) * 16, dst.size());
+        if (n)
+        {
+            if (memcmp(dst.data(), vecs, n) == 0)
+                return;
+            memcpy(dst.data(), vecs, n);
+        }
+    }
+    else
+    {
+        for (uint32_t v = 0; v < count; ++v)
+            for (uint32_t c = 0; c < width; ++c)
+                putFloat(*p, v * width + c, vecs[v * 4 + c]);
+    }
+    fx->shareParam(*p);
+}
+
+void fxSetTextureDirect(FxEffect* fx, x86::reg32 handle, x86::reg32 texGuest)
+{
+    if (!fx || !handle)
+        return;
+    FxParam* p = fx->param(handle);
+    if (!p)
+        return;
+    Object* o = texGuest ? lookup(texGuest) : nullptr;
+    if (texGuest && !o)
+        return;
+    FxEffect::setTexture(*p, o);
+    fx->shareParam(*p);
+}
+
+void fxCommitChangesDirect(FxEffect* fx, const x86::CPU& cpu)
+{
+    if (fx)
+        applyPass(*fx, cpu, false);
+}
+
+void fxEndPassDirect(FxEffect* fx)
+{
+    if (!fx)
+        return;
+    fx->m_pass = 0xffffffff;
+    fx->leaveDevice();
+    g_fxPassName = nullptr;
+}
+
+void fxEndDirect(FxEffect* fx)
+{
+    if (!fx)
+        return;
+    fx->m_pass = 0xffffffff;
+    fx->leaveDevice();
+    g_fxPassName = nullptr;
+    fx->m_begun = false;
 }
 
 }}

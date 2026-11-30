@@ -29,7 +29,8 @@
     X(ccar_v) X(ccar_f) X(ccar_f_atest) X(cmask_v) X(cmask_f) X(cmask_f_atest) \
     X(cparticle_v) X(cparticle_f) X(cparticle_f_atest) \
     X(csky_v) X(csky_f) X(csky_f_atest) X(cucap_v) \
-    X(cworldhl_v) X(cworldhl_f) X(cworldhl_f_atest)
+    X(cworldhl_v) X(cworldhl_f) X(cworldhl_f_atest) \
+    X(ccar_reflect_v) X(ccar_reflect_f) X(ccar_reflect_f_atest) X(filter4_sq_f)
 
 extern "C" {
 #define NFSU_DECLARE_SHADER(name) extern const unsigned char shader_##name[];
@@ -300,8 +301,9 @@ void* FramePool::take(uint32_t minimum, uint32_t* size)
 
 // ---- GpuHeap -------------------------------------------------------------------------------------------------------
 
-GpuHeap::GpuHeap(const char* name, SceKernelMemBlockType type, uint32_t chunkSize, uint32_t attributes)
-    :   m_name(name), m_type(type), m_chunkSize(chunkSize), m_attributes(attributes)
+GpuHeap::GpuHeap(const char* name, SceKernelMemBlockType type, uint32_t chunkSize, uint32_t attributes,
+                 uint32_t phycontReserve)
+    :   m_name(name), m_type(type), m_chunkSize(chunkSize), m_attributes(attributes), m_phycontReserve(phycontReserve)
 {
 }
 
@@ -334,31 +336,113 @@ static SceUID allocChunk(const char* name, SceKernelMemBlockType type, uint32_t*
     return uid;
 }
 
-bool GpuHeap::addChunk(uint32_t minimum)
+bool GpuHeap::addChunk(uint32_t minimum, bool allowEmergencyPhycont, bool allowUserMain)
 {
     const bool phycont = m_type == SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW;
     const uint32_t wanted = std::max(minimum, m_chunkSize);
     uint32_t size = wanted;
     const bool timed = perf::hitch();
     const uint32_t start = timed ? perf::now() : 0;
-    SceUID uid = allocChunk(m_name, m_type, &size, minimum);
+    SceUID uid = -1;
+    bool hitReserve = false;
+    bool dedicated = false;
+    if (phycont && m_phycontReserve > 0)
+    {
+        SceKernelFreeMemorySizeInfo info;
+        memset(&info, 0, sizeof(info));
+        info.size = sizeof(info);
+        if (sceKernelGetFreeMemorySize(&info) >= 0)
+        {
+            const uint32_t freePhy = info.size_phycont > 0 ? uint32_t(info.size_phycont) : 0u;
+            const uint32_t least = alignUp(std::max<uint32_t>(minimum, 1024u * 1024u), 1024u * 1024u);
+            if (freePhy >= m_phycontReserve + least)
+            {
+                const uint32_t avail = (freePhy - m_phycontReserve) & ~(1024u * 1024u - 1u);
+                size = std::min(wanted, avail);
+                uid = allocChunk(m_name, m_type, &size, minimum);
+            }
+            else
+            {
+                hitReserve = true;
+            }
+        }
+    }
+    else
+    {
+        uid = allocChunk(m_name, m_type, &size, minimum);
+    }
     if (uid < 0 && phycont)
     {
-        // The physically contiguous pool is small (26 MB free at startup): video memory next, main memory last.
-        // Main memory first starved the render targets (run 267, career start: free user -2 MB, cdram 39 MB, then
-        // sceGxmCreateRenderTarget out of memory).
+        // The physically contiguous pool is small (26 MB free at startup), and SceAvPlayer's hardware H.264 decoder
+        // needs 17 MB of phycont (13 MB 1 MB-aligned DPB + 3 MB YUV output frames + 1 MB workspace): video memory
+        // next, main memory last. Main memory first starved the render targets (run 267, career start: free user -2 MB, cdram 39 MB).
         size = wanted;
         uid = allocChunk(m_name, SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, &size, minimum);
         if (uid >= 0)
-            logInfo("gxm: %s heap: phycont memory used up, chunk in video memory", m_name);
+        {
+            if (hitReserve)
+            {
+                if (!m_loggedReserve)
+                {
+                    m_loggedReserve = true;
+                    logInfo("gxm: %s heap: keeping %u KB phycont reserved for movies, overflowing to video memory",
+                            m_name, unsigned(m_phycontReserve / 1024));
+                }
+            }
+            else
+            {
+                logInfo("gxm: %s heap: phycont memory used up, chunk in video memory", m_name);
+            }
+        }
     }
-    if (uid < 0 && (phycont || m_type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW))
+    if (uid < 0 && allowUserMain && (phycont || m_type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW))
     {
-        // Video memory is shared with the buffer heap's overflow above: main memory as the last resort.
-        size = wanted;
-        uid = allocChunk(m_name, SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, &size, minimum);
+        // Video memory is shared with the buffer heap's overflow above: main memory as a bounded last resort.
+        // Keep 6 MB of USER_MAIN free so sceGxmCreateRenderTarget, FramePool, SceGxmShaderPatcher and host allocations
+        // never hit SCE_GXM_ERROR_OUT_OF_MEMORY (0x805b0002) during mode transitions (e.g. Challenge -> Race Wars).
+        static constexpr uint32_t UserMainReserve = 6u * 1024u * 1024u;
+        SceKernelFreeMemorySizeInfo info;
+        memset(&info, 0, sizeof(info));
+        info.size = sizeof(info);
+        if (sceKernelGetFreeMemorySize(&info) >= 0)
+        {
+            const uint32_t freeUser = info.size_user > 0 ? uint32_t(info.size_user) : 0u;
+            const uint32_t least = alignUp(std::max<uint32_t>(minimum, 1024u * 1024u), 4096u);
+            if (freeUser >= UserMainReserve + least)
+            {
+                const uint32_t avail = (freeUser - UserMainReserve) & ~4095u;
+                const uint32_t userWanted = std::max(minimum, std::min(wanted, 2u * 1024u * 1024u));
+                size = std::min(userWanted, avail);
+                uid = allocChunk(m_name, SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, &size, minimum);
+                if (uid >= 0)
+                    logInfo("gxm: %s heap: video memory used up, +%u KB chunk in main memory (free user %u KB)",
+                            m_name, unsigned(size / 1024u), unsigned(freeUser / 1024u));
+            }
+            else if (!m_loggedUserReserve)
+            {
+                m_loggedUserReserve = true;
+                logInfo("gxm: %s heap: keeping %u KB USER_MAIN reserved for render targets/runtime (free user %u KB)",
+                        m_name, unsigned(UserMainReserve / 1024u), unsigned(freeUser / 1024u));
+            }
+        }
+    }
+    if (uid < 0 && allowEmergencyPhycont && (phycont || m_type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW))
+    {
+        // OOM rescue when both CDRAM and USER_MAIN (above UserMainReserve) are exhausted:
+        // - For large single textures (> 1 MB on CDRAM heap, e.g. 4 MB 1024x1024 car vinyl composites), allocate a
+        //   dedicated exact-size phycont chunk so releasing that texture returns the whole block immediately.
+        // - For vertex/index buffers or smaller textures facing imminent D3DERR_OUTOFVIDEOMEMORY crash (e.g. browsing
+        //   cars in FeCarSelect while 17 MB of movie phycont sits idle), borrow a small shared 1 MB (or exact aligned)
+        //   phycont chunk that automatically drains and frees back to phycont once CDRAM headroom returns.
+        size = alignUp(std::max<uint32_t>(minimum, 1024u * 1024u), 1024u * 1024u);
+        uid = sceKernelAllocMemBlock(m_name, SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, size, nullptr);
         if (uid >= 0)
-            logInfo("gxm: %s heap: video memory used up, chunk in main memory", m_name);
+        {
+            dedicated = (m_type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW && minimum > 1024u * 1024u);
+            if (!dedicated)
+                logInfo("gxm: %s heap: OOM emergency +%u KB chunk in phycont (cdram/user exhausted)",
+                        m_name, unsigned(size / 1024u));
+        }
     }
     if (uid < 0)
         return false;
@@ -369,11 +453,15 @@ bool GpuHeap::addChunk(uint32_t minimum)
         sceKernelFreeMemBlock(uid);
         return false;
     }
-    Chunk* c = new Chunk{ uid, static_cast<uint8_t*>(base), size, {} };
+    Chunk* c = new Chunk{ uid, static_cast<uint8_t*>(base), size, dedicated, {}, {} };
     c->addHole(0, size);
     m_chunks.push_back(c);
     m_totalBytes += size;
-    logInfo("gxm: %s heap +%u KB, %u of %u KB in use", m_name, size / 1024, m_usedBytes / 1024, m_totalBytes / 1024);
+    if (dedicated)
+        logInfo("gxm: %s heap: dedicated emergency +%u KB in phycont, %u of %u KB in use",
+                m_name, size / 1024, m_usedBytes / 1024, m_totalBytes / 1024);
+    else
+        logInfo("gxm: %s heap +%u KB, %u of %u KB in use", m_name, size / 1024, m_usedBytes / 1024, m_totalBytes / 1024);
     if (timed)
         growth(size, perf::now() - start);
     return true;
@@ -430,34 +518,49 @@ void* GpuHeap::take(Chunk* c, std::map<uint32_t, uint32_t>::iterator hole, uint3
 // size + alignment - 16 bytes always fits. The first-fit walk over every hole (std::map order) cost up to ~1 ms per
 // streaming frame with a fragmented heap (run 392); it stays as the fallback for holes that fit only by their
 // alignment.
-void* GpuHeap::allocate(uint32_t size, uint32_t alignment)
+void* GpuHeap::tryAllocate(uint32_t size, uint32_t alignment)
 {
     size = alignUp(size ? size : 1, 16);
     const uint32_t need = size + (alignment > 16 ? alignment - 16 : 0);
-    for (int attempt = 0; attempt < 2; ++attempt)
+    for (Chunk* c : m_chunks)
     {
-        for (Chunk* c : m_chunks)
+        if (c->dedicated)
+            continue;
+        auto best = c->bySize.lower_bound(std::make_pair(need, 0u));
+        if (best != c->bySize.end())
         {
-            auto best = c->bySize.lower_bound(std::make_pair(need, 0u));
-            if (best != c->bySize.end())
-            {
-                auto hole = c->holes.find(best->second);
-                return take(c, hole, alignUp(hole->first, alignment), size);
-            }
+            auto hole = c->holes.find(best->second);
+            return take(c, hole, alignUp(hole->first, alignment), size);
         }
-        for (Chunk* c : m_chunks)
+    }
+    for (Chunk* c : m_chunks)
+    {
+        if (c->dedicated)
+            continue;
+        for (auto it = c->holes.begin(); it != c->holes.end(); ++it)
         {
-            for (auto it = c->holes.begin(); it != c->holes.end(); ++it)
-            {
-                const uint32_t start = alignUp(it->first, alignment);
-                if (start + size <= it->first + it->second)
-                    return take(c, it, start, size);
-            }
+            const uint32_t start = alignUp(it->first, alignment);
+            if (start + size <= it->first + it->second)
+                return take(c, it, start, size);
         }
-        if (attempt == 0 && !addChunk(size + alignment))
-            return nullptr;
     }
     return nullptr;
+}
+
+void* GpuHeap::allocate(uint32_t size, uint32_t alignment, bool allowEmergencyPhycont, bool allowUserMain)
+{
+    if (void* p = tryAllocate(size, alignment))
+        return p;
+    size = alignUp(size ? size : 1, 16);
+    // Memblock bases are at least 4 KB aligned (256 KB for CDRAM, 1 MB for phycont), so alignments <= 4096
+    // need no padding on a fresh chunk (avoids rounding 4096 KB textures up to 4352 KB).
+    const uint32_t minChunk = alignment <= 4096 ? size : size + alignment;
+    if (!addChunk(minChunk, allowEmergencyPhycont, allowUserMain))
+        return nullptr;
+    Chunk* added = m_chunks.back();
+    if (added->dedicated && !added->holes.empty())
+        return take(added, added->holes.begin(), 0, size);
+    return tryAllocate(size, alignment);
 }
 
 void GpuHeap::free(void* pointer)
@@ -490,14 +593,14 @@ void GpuHeap::free(void* pointer)
     // An empty chunk goes back to the system (but the first one stays): the heaps grew in load peaks and kept that
     // memory for good, and a later render target found no main memory left (run 266, career start: GXM out of
     // memory after a fifth gxm_buffers chunk).
-    if (size == c->size && c != m_chunks.front())
+    if (size == c->size && (c->dedicated || c != m_chunks.front()))
     {
         m_chunks.erase(std::find(m_chunks.begin(), m_chunks.end(), c));
         sceGxmUnmapMemory(c->base);
         sceKernelFreeMemBlock(c->uid);
         m_totalBytes -= c->size;
-        logInfo("gxm: %s heap -%u KB, %u of %u KB in use", m_name, c->size / 1024, m_usedBytes / 1024,
-                m_totalBytes / 1024);
+        logInfo("gxm: %s heap -%u KB%s, %u of %u KB in use", m_name, c->size / 1024,
+                c->dedicated ? " (dedicated phycont)" : "", m_usedBytes / 1024, m_totalBytes / 1024);
         delete c;
     }
 }
@@ -509,6 +612,8 @@ bool FrameRenderer::init(SceGxmContext* context, SceGxmShaderPatcher* patcher, v
     m_context = context;
     m_patcher = patcher;
     m_main.context = context;
+    sceGxmSetYuvProfile(m_context, 0, SCE_GXM_YUV_PROFILE_BT601_STANDARD);
+    sceGxmSetYuvProfile(m_context, 1, SCE_GXM_YUV_PROFILE_BT709_STANDARD);
     m_uploadLock = new Mutex("gxm_uploads");
     m_uploadDone = new CondVar("gxm_uploads", *m_uploadLock);
     m_precomputed = Config::getBool("gxm_precomputed", true);
@@ -520,12 +625,21 @@ bool FrameRenderer::init(SceGxmContext* context, SceGxmShaderPatcher* patcher, v
     m_drawSort = Config::getChoice("alpha_draw_order", DrawOrders, 2, 0) == 0;
     logInfo("gxm: alpha-tested draws %s (alpha_draw_order=%s)", m_drawSort ? "after opaque draws" : "in game order",
             m_drawSort ? "sorted" : "game");
-    m_textureHeap = new GpuHeap("gxm_textures", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, 16 * 1024 * 1024,
+    // When hardware movies (SceAvPlayer) are enabled, keep 17 MB of the Vita's 26 MB phycont pool reserved so
+    // SceVideodec's exact 17 MB (13 MB 1 MB-aligned DPB + 3 MB YUV output frames + 1 MB workspace) can always
+    // allocate. Using 4 MB chunks for both heaps minimizes CDRAM fragmentation and returns empty chunks promptly.
+    const bool reserveForMovies = Config::getBool("hw_movies", true) && !Config::getBool("skip_movies", false);
+    const uint32_t texChunk = reserveForMovies ? 4u * 1024u * 1024u : 16u * 1024u * 1024u;
+    const uint32_t bufChunk = reserveForMovies ? 4u * 1024u * 1024u : 8u * 1024u * 1024u;
+    const uint32_t phycontReserve = reserveForMovies ? 17u * 1024u * 1024u : 0u;
+    if (reserveForMovies)
+        logInfo("gxm: reserving %u MB phycont for hardware movies (tex chunk %u MB, buf chunk %u MB)",
+                unsigned(phycontReserve / (1024u * 1024u)), unsigned(texChunk / (1024u * 1024u)),
+                unsigned(bufChunk / (1024u * 1024u)));
+    m_textureHeap = new GpuHeap("gxm_textures", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, texChunk,
                                 SCE_GXM_MEMORY_ATTRIB_RW);
-    // Phycont memory: nothing else uses that pool, and every MB the buffers leave in main memory goes to the guest
-    // arena (memmap.cpp s_reserveMemory).
-    m_bufferHeap = new GpuHeap("gxm_buffers", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, 8 * 1024 * 1024,
-                               SCE_GXM_MEMORY_ATTRIB_READ);
+    m_bufferHeap = new GpuHeap("gxm_buffers", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, bufChunk,
+                               SCE_GXM_MEMORY_ATTRIB_READ, phycontReserve);
 
     // Programs.
     auto registerProgram = [this](const char* name, SceGxmShaderPatcherId* id) -> const SceGxmProgram* {
@@ -552,7 +666,7 @@ bool FrameRenderer::init(SceGxmContext* context, SceGxmShaderPatcher* patcher, v
         for (int v = 0; v < Variants; ++v)
         {
             // Without the variant: the plain program (the layer never selects it).
-            if ((v == 1 && f == render::FpClear) || (v >= 2 && !info.blendFactor))
+            if ((v == 1 && (f == render::FpClear || f == render::FpFilter4Sq)) || (v >= 2 && !info.blendFactor))
             {
                 m_fragmentPrograms[f][v] = m_fragmentPrograms[f][0];
                 m_fragmentPrograms[f][v].owned = false;
@@ -803,19 +917,88 @@ void FrameRenderer::destroy(int kind, void* object)
 void FrameRenderer::release(render::TextureStorage* texture)
 {
     if (texture)
-        m_pending.push_back(Pending{ 0, texture, m_lastIndex + 1 });
+        m_pending.push_back(Pending{ 0, texture, texture->lastUse });
 }
 
 void FrameRenderer::release(render::DepthStorage* depth)
 {
     if (depth)
-        m_pending.push_back(Pending{ 1, depth, m_lastIndex + 1 });
+        m_pending.push_back(Pending{ 1, depth, depth->lastUse });
 }
 
 void FrameRenderer::release(render::BufferStorage* buffer)
 {
     if (buffer)
-        m_pending.push_back(Pending{ 2, buffer, m_lastIndex + 1 });
+        m_pending.push_back(Pending{ 2, buffer, buffer->lastUse });
+}
+
+void FrameRenderer::drainPending()
+{
+    completedFrame();
+    freePending();
+    if (!m_pending.empty() && waitForPending())
+        freePending();
+}
+
+int FrameRenderer::setTextureExternalYuv(render::TextureStorage* storage, const void* yuvData, uint32_t width,
+                                         uint32_t height, uint32_t formatMode)
+{
+    if (!storage || !yuvData || width < 16 || height < 2)
+        return -1;
+    Texture* t = static_cast<Texture*>(storage);
+    static const SceGxmTextureFormat Formats[8] = {
+        SCE_GXM_TEXTURE_FORMAT_YUV420P2_CSC0,
+        SCE_GXM_TEXTURE_FORMAT_YUV420P2_CSC1,
+        SCE_GXM_TEXTURE_FORMAT_YVU420P2_CSC0,
+        SCE_GXM_TEXTURE_FORMAT_YVU420P2_CSC1,
+        SCE_GXM_TEXTURE_FORMAT_YUV420P3_CSC0,
+        SCE_GXM_TEXTURE_FORMAT_YUV420P3_CSC1,
+        SCE_GXM_TEXTURE_FORMAT_YVU420P3_CSC0,
+        SCE_GXM_TEXTURE_FORMAT_YVU420P3_CSC1
+    };
+    const SceGxmTextureFormat fmt = Formats[formatMode & 7u];
+    SceGxmTexture tex;
+    memset(&tex, 0, sizeof(tex));
+    int r = sceGxmTextureInitLinear(&tex, yuvData, fmt, width, height, 0);
+    if (r < 0)
+        return r;
+    sceGxmTextureSetUAddrMode(&tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    sceGxmTextureSetVAddrMode(&tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    sceGxmTextureSetMinFilter(&tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
+    sceGxmTextureSetMagFilter(&tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
+    static bool s_loggedTex = false;
+    if (!s_loggedTex)
+    {
+        s_loggedTex = true;
+        const int val = sceGxmTextureValidate(&tex);
+        const uint32_t* cw = reinterpret_cast<const uint32_t*>(&tex);
+        logInfo("gxm: ext yuv fmt=0x%08x %ux%u data=%p validate=0x%08x cw=[%08x %08x %08x %08x]",
+                unsigned(fmt), unsigned(width), unsigned(height), yuvData, unsigned(val),
+                unsigned(cw[0]), unsigned(cw[1]), unsigned(cw[2]), unsigned(cw[3]));
+    }
+    {
+        LwLockGuard guard(m_extTexLock);
+        t->extTexture = tex;
+        t->external.store(true, std::memory_order_release);
+    }
+    t->levelAlpha[0].store(255, std::memory_order_relaxed);
+    return 0;
+}
+
+void FrameRenderer::clearTextureExternal(render::TextureStorage* storage)
+{
+    if (!storage)
+        return;
+    Texture* t = static_cast<Texture*>(storage);
+    LwLockGuard guard(m_extTexLock);
+    t->external.store(false, std::memory_order_release);
+}
+
+void FrameRenderer::waitIdle()
+{
+    const uint32_t target = m_lastSubmitted.load(std::memory_order_acquire);
+    for (int i = 0; i < 500 && completedFrame() < target; ++i)
+        sceKernelDelayThread(1000);
 }
 
 // ---- Resources (game thread) ---------------------------------------------------------------------------------------
@@ -824,26 +1007,42 @@ void FrameRenderer::release(render::BufferStorage* buffer)
 // releases one world and creates the next can run the heap dry with megabytes about to be freed. Before failing:
 // free what is finished, then wait (at most 200 ms) for the submitted frames the rest waits for. The frame being
 // recorded cannot finish meanwhile.
-void* FrameRenderer::allocateTexture(uint32_t bytes, uint32_t alignment)
+void* FrameRenderer::allocateTexture(uint32_t bytes, uint32_t alignment, bool allowEmergencyPhycont)
 {
-    return allocateFrom(m_textureHeap, bytes, alignment);
+    return allocateFrom(m_textureHeap, bytes, alignment, allowEmergencyPhycont);
 }
 
-void* FrameRenderer::allocateFrom(GpuHeap* heap, uint32_t bytes, uint32_t alignment)
+void* FrameRenderer::allocateFrom(GpuHeap* heap, uint32_t bytes, uint32_t alignment, bool allowEmergencyPhycont)
 {
-    void* p = heap->allocate(bytes, alignment);
+    // 1. Fast path: reuse an existing hole without growing any OS memblock.
+    void* p = heap->tryAllocate(bytes, alignment);
     if (p)
         return p;
+
+    // 2. Drain already-completed released resources BEFORE allocating a new chunk so mode transitions
+    //    (Challenge -> Garage -> Race Wars) reuse freed GPU memory instead of spilling into USER_MAIN.
     if (!m_pending.empty())
     {
         completedFrame();
         freePending();
-        p = heap->allocate(bytes, alignment);
-        if (!p && waitForPending())
-        {
-            freePending();
-            p = heap->allocate(bytes, alignment);
-        }
+        p = heap->tryAllocate(bytes, alignment);
+        if (p)
+            return p;
+    }
+
+    // 3. Grow in primary GPU memory only (CDRAM / non-reserved phycont), without touching USER_MAIN yet.
+    p = heap->allocate(bytes, alignment, false, /*allowUserMain=*/false);
+    if (p)
+        return p;
+
+    // 4. Primary GPU memory is full: wait for in-flight released resources to finish on the GPU before spilling
+    //    into USER_MAIN_NC_RW (shared with sceGxmCreateRenderTarget, FramePool, and shader patcher).
+    if (!m_pending.empty() && waitForPending())
+    {
+        freePending();
+        p = heap->tryAllocate(bytes, alignment);
+        if (!p)
+            p = heap->allocate(bytes, alignment, false, /*allowUserMain=*/false);
         if (p)
         {
             static uint32_t s_rescued = 0;
@@ -853,6 +1052,12 @@ void* FrameRenderer::allocateFrom(GpuHeap* heap, uint32_t bytes, uint32_t alignm
             return p;
         }
     }
+
+    // 5. Bounded overflow into USER_MAIN_NC_RW (preserving UserMainReserve) and optional emergency phycont.
+    p = heap->allocate(bytes, alignment, allowEmergencyPhycont, /*allowUserMain=*/true);
+    if (p)
+        return p;
+
     heap->failed(bytes);
     return nullptr;
 }
@@ -895,7 +1100,7 @@ render::TextureStorage* FrameRenderer::createTexture(const render::TextureDesc& 
         t->stride = strideInPixels * 4;
         t->bytes = t->stride * desc.height;
         t->faceStride = t->bytes;
-        t->data = allocateTexture(t->bytes, 256);
+        t->data = allocateTexture(t->bytes, 256, desc.allowPhycont);
         if (!t->data)
         {
             delete t;
@@ -914,7 +1119,7 @@ render::TextureStorage* FrameRenderer::createTexture(const render::TextureDesc& 
         t->stride = alignUp(desc.width, 8) * texture::unitBytes(desc.format);
         t->bytes = t->stride * desc.height;
         t->faceStride = t->bytes;
-        t->data = allocateTexture(t->bytes, 256);
+        t->data = allocateTexture(t->bytes, 256, desc.allowPhycont);
         if (!t->data)
         {
             delete t;
@@ -926,7 +1131,7 @@ render::TextureStorage* FrameRenderer::createTexture(const render::TextureDesc& 
     t->stride = 0;
     t->faceStride = texture::faceStride(desc.format, desc.width, desc.height, desc.levels);
     t->bytes = texture::totalBytes(desc.format, desc.width, desc.height, desc.levels, desc.cube);
-    t->data = allocateTexture(t->bytes, 256);
+    t->data = allocateTexture(t->bytes, 256, desc.allowPhycont);
     if (!t->data)
     {
         delete t;
@@ -1156,11 +1361,11 @@ render::DepthStorage* FrameRenderer::createDepth(uint32_t width, uint32_t height
     return d;
 }
 
-render::BufferStorage* FrameRenderer::createBuffer(uint32_t size)
+render::BufferStorage* FrameRenderer::createBuffer(uint32_t size, bool allowEmergencyPhycont)
 {
     Buffer* b = new Buffer();
     b->size = size;
-    b->data = allocateFrom(m_bufferHeap, size, 16);
+    b->data = allocateFrom(m_bufferHeap, size, 16, allowEmergencyPhycont);
     if (!b->data)
     {
         delete b;
@@ -1195,15 +1400,30 @@ SceGxmRenderTarget* FrameRenderer::renderTarget(uint32_t width, uint32_t height)
     auto it = m_targets.find(key);
     if (it != m_targets.end())
         return it->second;
-    SceGxmRenderTargetParams params;
-    memset(&params, 0, sizeof(params));
-    params.width = uint16_t(width);
-    params.height = uint16_t(height);
-    params.scenesPerFrame = 8;
-    params.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
-    params.driverMemBlock = -1;
+    static constexpr uint32_t ScenesTry[] = { 8u, 4u, 2u, 1u };
     SceGxmRenderTarget* target = nullptr;
-    const int result = sceGxmCreateRenderTarget(&params, &target);
+    int result = -1;
+    uint32_t usedScenes = 8u;
+    for (uint32_t scenes : ScenesTry)
+    {
+        SceGxmRenderTargetParams params;
+        memset(&params, 0, sizeof(params));
+        params.width = uint16_t(width);
+        params.height = uint16_t(height);
+        params.scenesPerFrame = scenes;
+        params.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
+        params.driverMemBlock = -1;
+        result = sceGxmCreateRenderTarget(&params, &target);
+        if (result >= 0)
+        {
+            usedScenes = scenes;
+            break;
+        }
+        if (result != int(SCE_GXM_ERROR_OUT_OF_MEMORY))
+            break;
+    }
+    if (result >= 0 && usedScenes < 8u)
+        logInfo("gxm: render target %ux%u created with reduced scenesPerFrame=%u", width, height, usedScenes);
     if (result < 0)
     {
         SceKernelFreeMemorySizeInfo info;
@@ -1212,9 +1432,8 @@ SceGxmRenderTarget* FrameRenderer::renderTarget(uint32_t width, uint32_t height)
         if (sceKernelGetFreeMemorySize(&info) >= 0)
             logInfo("gxm: render target failed with free user %d KB, cdram %d KB, phycont %d KB",
                     info.size_user / 1024, info.size_cdram / 1024, info.size_phycont / 1024);
-    }
-    if (result < 0)
         fatal("sceGxmCreateRenderTarget(%ux%u) failed: 0x%08x", width, height, result);
+    }
     m_targets[key] = target;
     return target;
 }
@@ -1517,6 +1736,12 @@ void FrameRenderer::upload(void* buffer, const render::UniformField* fields, uin
 SceGxmTexture FrameRenderer::samplerTexture(const render::DrawState& s, uint32_t i) const
 {
     const Texture* t = s.textures[i] ? static_cast<const Texture*>(s.textures[i]) : m_black;
+    if (t->external.load(std::memory_order_acquire))
+    {
+        LwLockGuard guard(m_extTexLock);
+        if (t->external.load(std::memory_order_relaxed))
+            return t->extTexture;
+    }
     SceGxmTexture texture = t->texture;
     const render::Sampler& sm = s.samplers[i];
     const bool pow2 = powerOfTwo(t->desc.width) && powerOfTwo(t->desc.height);
@@ -1562,6 +1787,13 @@ void FrameRenderer::setFixedState(ContextState& c, SceGxmContext* context, const
         sceGxmSetFrontDepthFunc(context, SceGxmDepthFunc(func << 22));
         sceGxmSetFrontDepthWriteEnable(context, s.depthEnable && s.depthWrite ? SCE_GXM_DEPTH_WRITE_ENABLED
                                                                                : SCE_GXM_DEPTH_WRITE_DISABLED);
+    }
+    if (first || s.depthBias != c.last.depthBias)
+    {
+        const int factor = s.depthBias ? -1 : 0;
+        const int units = s.depthBias ? -2 : 0;
+        sceGxmSetFrontDepthBias(context, factor, units);
+        sceGxmSetBackDepthBias(context, factor, units);
     }
     if (first || s.cullMode != c.last.cullMode)
     {
@@ -2131,6 +2363,8 @@ FrameRenderer::Shown FrameRenderer::drawFrame(const render::Frame& frame, const 
                 sceGxmSetViewportEnable(m_context, SCE_GXM_VIEWPORT_ENABLED);
                 sceGxmSetRegionClip(m_context, SCE_GXM_REGION_CLIP_NONE, 0, 0, p.width - 1, p.height - 1);
                 sceGxmSetTwoSidedEnable(m_context, SCE_GXM_TWO_SIDED_DISABLED);
+                sceGxmSetYuvProfile(m_context, 0, SCE_GXM_YUV_PROFILE_BT601_STANDARD);
+                sceGxmSetYuvProfile(m_context, 1, SCE_GXM_YUV_PROFILE_BT709_STANDARD);
                 sceGxmSetPrecomputedVertexState(m_context, nullptr);
                 sceGxmSetPrecomputedFragmentState(m_context, nullptr);
                 m_main.state.reset(p.scaleX, p.scaleY);
@@ -2143,6 +2377,8 @@ FrameRenderer::Shown FrameRenderer::drawFrame(const render::Frame& frame, const 
             sceGxmSetViewportEnable(m_context, SCE_GXM_VIEWPORT_ENABLED);
             sceGxmSetRegionClip(m_context, SCE_GXM_REGION_CLIP_NONE, 0, 0, p.width - 1, p.height - 1);
             sceGxmSetTwoSidedEnable(m_context, SCE_GXM_TWO_SIDED_DISABLED);
+            sceGxmSetYuvProfile(m_context, 0, SCE_GXM_YUV_PROFILE_BT601_STANDARD);
+            sceGxmSetYuvProfile(m_context, 1, SCE_GXM_YUV_PROFILE_BT709_STANDARD);
             m_main.state.reset(p.scaleX, p.scaleY);
             for (uint32_t n = 0; n < p.orderCount; ++n)
                 draw(m_main, frame, m_order[p.firstOrder + n]);
@@ -2462,6 +2698,8 @@ bool FrameRenderer::recordJob(Worker& w, const render::Frame& frame, const Job& 
     }
     // A list starts from a reset GPU state.
     sceGxmSetDefaultRegionClipAndViewport(context, p.width - 1, p.height - 1);
+    sceGxmSetYuvProfile(context, 0, SCE_GXM_YUV_PROFILE_BT601_STANDARD);
+    sceGxmSetYuvProfile(context, 1, SCE_GXM_YUV_PROFILE_BT709_STANDARD);
     sceGxmSetViewportEnable(context, SCE_GXM_VIEWPORT_ENABLED);
     sceGxmSetRegionClip(context, SCE_GXM_REGION_CLIP_NONE, 0, 0, p.width - 1, p.height - 1);
     sceGxmSetTwoSidedEnable(context, SCE_GXM_TWO_SIDED_DISABLED);

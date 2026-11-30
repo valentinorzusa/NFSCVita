@@ -3,15 +3,41 @@
 
 #include <x86.h>
 #include <winapi/types.h>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
 
 namespace win32 { class WinApplication; }
 
-// Winsock 2. The port is offline: WSAStartup reports the network subsystem as not ready, every socket call fails
-// with WSANOTINITIALISED, name lookups find nothing. Byte order helpers work.
+// Winsock 2. When no VirtualNet backend is installed the port is offline (WSASYSNOTREADY / WSANOTINITIALISED).
+// When a VirtualNet backend is installed (e.g. NFSC offline EA Nation bot server), all socket calls route locally
+// in memory with zero external network I/O.
 namespace win32 { namespace ws2_32
 {
 
 typedef x86::reg32 SOCKET;
+
+struct VirtualUdpPacket
+{
+    uint32_t             srcIpNetOrder;
+    uint16_t             srcHostPort;
+    std::vector<uint8_t> data;
+};
+
+struct VirtualNet
+{
+    virtual ~VirtualNet() = default;
+    virtual bool     resolveHost(const char* name, uint32_t* outIpNetOrder) = 0;
+    virtual uint32_t tcpConnect(uint32_t ipNetOrder, uint16_t hostPort) = 0;
+    virtual void     tcpSend(uint32_t sessionId, const uint8_t* data, size_t len, std::vector<uint8_t>& outReply) = 0;
+    virtual void     tcpPoll(uint32_t sessionId, std::vector<uint8_t>& outReply, bool* outClosed) = 0;
+    virtual void     tcpClose(uint32_t sessionId) = 0;
+    virtual void     udpSend(uint16_t localHostPort, uint32_t dstIpNetOrder, uint16_t dstHostPort,
+                             const uint8_t* data, size_t len, std::vector<VirtualUdpPacket>& outReplies) = 0;
+};
+
+void setVirtualNet(VirtualNet* net);
+VirtualNet* virtualNet();
 
 int WSAStartup(WinApplication* app, x86::CPU& cpu, WORD wVersionRequested, x86::reg32 lpWSAData);
 int WSACleanup(WinApplication* app, x86::CPU& cpu);

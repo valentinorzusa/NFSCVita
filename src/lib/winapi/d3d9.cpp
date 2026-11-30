@@ -128,14 +128,17 @@ x86::reg32 g_methodSelf = 0;
 
 void noteMethod(WinApplication* app, x86::CPU& cpu)
 {
-    g_methodCaller = app->getMemory<x86::reg32>(cpu.esp);
+    RC_USE(app);
     g_methodSlot = cpu.ip;
+    if (__builtin_expect(!s_refLogs, 1))
+        return;
+    g_methodCaller = *reinterpret_cast<const x86::reg32*>(g_guestBase + cpu.esp);
     // The object the method runs on: a texture with a history (or a surface of one) notes the call.
-    const x86::reg32 self = app->getMemory<x86::reg32>(cpu.esp + 4);
+    const x86::reg32 self = *reinterpret_cast<const x86::reg32*>(g_guestBase + cpu.esp + 4);
     g_methodSelf = self;
     if (self - s_objectStart >= s_objectEnd - s_objectStart)
         return;
-    const uint32_t handle = app->getMemory<x86::reg32>(self + 4);
+    const uint32_t handle = *reinterpret_cast<const x86::reg32*>(g_guestBase + self + 4);
     if (handle >= s_objects.size() || !s_objects[handle])
         return;
     Object* o = s_objects[handle];
@@ -147,7 +150,7 @@ void noteMethod(WinApplication* app, x86::CPU& cpu)
 
 void Object::noteRef(char op)
 {
-    if (m_kind != KindTexture || !s_refLogs)
+    if (__builtin_expect(!s_refLogs, 1) || m_kind != KindTexture)
         return;
     if (!m_refLog)
     {
@@ -169,7 +172,8 @@ void Object::noteRef(char op)
 ULONG Object::addRef()
 {
     ++m_refs;
-    noteRef('+');
+    if (__builtin_expect(s_refLogs, 0))
+        noteRef('+');
     return m_refs;
 }
 
@@ -177,7 +181,8 @@ void Object::bind()
 {
     ++m_bindings;
     ++m_refs;
-    noteRef('b');
+    if (__builtin_expect(s_refLogs, 0))
+        noteRef('b');
 }
 
 ULONG Object::unbind()
@@ -194,7 +199,8 @@ ULONG Object::release()
 ULONG Object::drop(char op)
 {
     const ULONG refs = --m_refs;
-    noteRef(op);
+    if (__builtin_expect(s_refLogs, 0))
+        noteRef(op);
     if (!refs)
     {
         // Diagnostics for "object was released": what the block held last, and the rarer kinds as they go.
@@ -273,15 +279,15 @@ x86::reg32 publish(WinApplication* app, Object* object)
 
 Object* lookup(x86::reg32 guest)
 {
-    if (!guest)
+    if (__builtin_expect(!guest, 0))
         return nullptr;
-    if (guest - s_objectStart >= s_objectEnd - s_objectStart)
+    if (__builtin_expect(guest - s_objectStart >= s_objectEnd - s_objectStart, 0))
     {
         pf::logError("d3d9: 0x%08x is not a Direct3D object", guest);
         return nullptr;
     }
-    const uint32_t handle = s_app->getMemory<x86::reg32>(guest + 4);
-    if (handle >= s_objects.size() || !s_objects[handle])
+    const uint32_t handle = *reinterpret_cast<const x86::reg32*>(g_guestBase + guest + 4);
+    if (__builtin_expect(handle >= s_objects.size() || !s_objects[handle], 0))
     {
         static const char* const names[KindCount] = { "Direct3D", "device", "texture", "cube texture", "surface",
             "vertex buffer", "index buffer", "vertex declaration", "effect", "effect pool", "query", "fx effect",

@@ -54,6 +54,8 @@ public:
     // Queues the recorded frame: drawn on the render thread and shown vblanks vblanks after the previous image
     // (1: 60 Hz, 2: 30 Hz), in the window rectangle of its back buffer. Never waits.
     void submitFrame(render::Frame* frame, uint32_t vblanks);
+    // Temporarily overrides submitFrame's vblanks (0 = default, 1 = 60 Hz during hardware movie playback).
+    void setVblanksOverride(uint32_t vblanks);
     // Index of the newest frame the GPU has finished; every older frame is finished too.
     uint32_t completedFrame();
     // Index of the newest frame begun (render::Frame::index), 0 before the first.
@@ -88,11 +90,20 @@ public:
     void waitUpload(uint32_t ticket);
     render::DepthStorage* createDepth(uint32_t width, uint32_t height);
     // Vertex or index data; BufferStorage::data is written directly.
-    render::BufferStorage* createBuffer(uint32_t size);
+    render::BufferStorage* createBuffer(uint32_t size, bool allowEmergencyPhycont = false);
     // Freed once the frames that may still read the resource and its queued uploads are finished.
     void release(render::TextureStorage* texture);
     void release(render::DepthStorage* depth);
     void release(render::BufferStorage* buffer);
+    // Game thread: frees every pending released resource whose frames have finished (waiting for submitted frames).
+    void drainPending();
+    // Game thread: points a texture's GXM descriptor at an external GPU-mapped NV12/NV21 buffer (SceAvPlayer video).
+    // formatMode: 0=YUV420P2_CSC0, 1=YUV420P2_CSC1, 2=YVU420P2_CSC0, 3=YVU420P2_CSC1. Returns 0 on success.
+    int  setTextureExternalYuv(render::TextureStorage* texture, const void* yuvData, uint32_t width, uint32_t height,
+                               uint32_t formatMode);
+    void clearTextureExternal(render::TextureStorage* texture);
+    // Game thread: waits until every submitted frame has finished on the GPU.
+    void waitIdle();
 
 private:
     Device();

@@ -1,219 +1,240 @@
-<a id="readme-top"></a>
+# NFSCVita
 
-<div align="center">
+![NFSCVita](assets/logo.png)
 
-<img src="assets/logo.png" alt="NFSCVita" width="128" height="128">
+[![standard-readme compliant](https://img.shields.io/badge/readme%20style-standard-brightgreen.svg?style=flat-square)](https://github.com/RichardLitt/standard-readme)
+![platform](https://img.shields.io/badge/platform-PS%20Vita-003791.svg?style=flat-square)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
 
-<h3 align="center">NFSCVita</h3>
+Static recompilation port of Need for Speed Carbon (PC v1.4) for PlayStation Vita.
 
-<p align="center">
-  <b>Need for Speed Carbon, on the PS Vita</b>
-  <br />
-  <br />
-  A fan port of the PC version of Need for Speed Carbon (2006, version 1.4)
-  <br />
-  <br />
-  <a href="#install">Install</a>
-  &nbsp;·&nbsp;
-  <a href="#controls">Controls</a>
-  &nbsp;·&nbsp;
-  <a href="#settings">Settings</a>
-  &nbsp;·&nbsp;
-  <a href="#known-issues">Known issues</a>
-  &nbsp;·&nbsp;
-  <a href="../../issues">Report a bug</a>
-</p>
+This repository is a custom fork built on top of [Swisha33/NFSCVita](https://github.com/Swisha33/NFSCVita) (v0.1.8). It adds ARM/NEON native game kernels, single-pass car reflections and Carbon bloom shaders, hardware-accelerated `SceAvPlayer` H.264 movie playback, native PlayStation Vita button prompts, an optional PS2 control layout, Vita speaker EQ and gain boost, TrackStreamer acceleration, local offline EA Nation emulation, and GXM GPU memory stability fixes (including render-target and garage `FeCarSelect` OOM recovery).
 
-</div>
+**No game files are included.** You must supply your own legal copy of *Need for Speed Carbon* for PC (v1.4). Neither the repository nor any build ships original game executables, assets, or generated game C++.
 
-> **Version 0.1.4, early pre-release.** Races, free roam and the career start (through the prologue into the free roam) work, but the game runs at about
-> 20 fps (target: 30) and there are known issues. Expect bugs; save often.
+## Table of Contents
 
-> **Vibe-coded.** This port was written almost entirely by an AI coding assistant
-> ([Claude Code](https://claude.com/claude-code)), directed and play-tested on a real Vita by the maintainer. Changes
-> are tested on hardware and logged in [docs/STATUS.md](docs/STATUS.md), but expect rough edges in the code.
+- [Background](#background)
+- [Install](#install)
+- [Usage](#usage)
+- [Configuration](#configuration)
+- [Build](#build)
+- [Known Issues](#known-issues)
+- [Credits](#credits)
+- [Contributing](#contributing)
+- [License](#license)
 
-This is not a decompilation or a rewrite of the game. The code of your own `NFSC.exe` is translated to C++ ahead of
-time (static recompilation) and runs on the Vita with replacements for what the Vita lacks: Windows, Direct3D 9
-(drawn with sceGxm), DirectSound, DirectInput and the Visual C++ 7.1 runtime. The gameplay itself (physics, AI,
-career, saves) is the game's own.
+## Background
 
-**No game files are included.** You need your own copy of the PC game. The VPK contains the port's runtime and the
-code recompiled from the game's executable, but none of its data: the game reads that from your copy on the memory
-card.
+NFSCVita is not an emulator or a from-scratch rewrite. A static recompiler translates the x86 machine code of your own `NFSC.exe` (and its audio banks) into C++ ahead of time, which is then compiled natively for the PlayStation Vita's ARM Cortex-A9 with Clang, ThinLTO, and Profile-Guided Optimization (PGO).
 
-## Requirements
+To run on Vita hardware, the runtime replaces the original Windows dependencies with Vita-native implementations:
 
-- Need for Speed Carbon for PC, **version 1.4**, installed (your own copy). The port is built against one exact
-  `NFSC.exe` (unwrapped, 7,217,152 bytes, SHA-256
-  `baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3`), the same one the
-  [Mac](https://github.com/vasist15-source/nfs-carbon-mac) and
-  [Android](https://github.com/codepdbh/nfscarbonpc-androidevolved) ports require. The game checks it at start and
-  closes with a message in the log if it differs.
-- PS Vita with HENkaku / Ensō and [VitaShell](https://github.com/TheOfficialFloW/VitaShell)
-- About 5.5 GB free on the memory card (about 4.5 GB without the `MOVIES` folder, which the port skips)
-- [CapUnlocker](https://github.com/GrapheneCt/CapUnlocker) is strongly recommended: it lets the port use the
-  Vita's fourth CPU core.
-- [PSVshell](https://github.com/Electry/PSVshell) is strongly recommended: set the CPU to 500 MHz (the speeds below
-  were measured at 500). The
-  port sets the bus and GPU clocks itself but leaves the CPU clock to you (see `cpu_clock` under
-  [Settings](#settings)).
+- **Direct3D 9 / D3DX9** → `sceGxm` renderer and precompiled Cg/GXP shaders
+- **DirectSound** → `sceAudioOut` mixer with NEON resampling, native bank kernels, and speaker EQ
+- **DirectInput / Win32 / Winsock** → `sceCtrl` / touch input, POSIX/Vita I/O, and local loopback EA Nation stubs
+- **VP6 Movies** → `SceAvPlayer` hardware H.264 + AAC playback for converted `.mp4` cutscenes
+
+The port builds directly on the runtime and recompiler lineage of [NDRWhun/UG1VITA](https://github.com/NDRWhun/UG1VITA) and [Swisha33/NFSCVita](https://github.com/Swisha33/NFSCVita). Detailed engineering history lives in [docs/STATUS.md](docs/STATUS.md) and [docs/RELEASE-NOTES.md](docs/RELEASE-NOTES.md).
 
 ## Install
 
-1. Download `NFSCVita.vpk` from the [Releases](../../releases) page (or [build it yourself](#build)) and install it
-   with VitaShell.
-2. On your PC, open the game folder (the one with `NFSC.exe`) and copy **everything inside it** to
-   `ux0:data/NFSCVITA/` (VitaShell's FTP or USB mode works). `NFSC.exe` must end up at `ux0:data/NFSCVITA/NFSC.exe`.
-   The `MOVIES` folder can be left out.
-3. **Highly recommended:** install [CapUnlocker](https://github.com/GrapheneCt/CapUnlocker) (follow its
-   instructions). It lets the port use the Vita's fourth CPU core; the speeds in this README were measured with it.
-4. Start the game from the home screen.
+### Requirements
 
-If the game closes right away, `ux0:data/NFSCVITA/nfscvita.log` says why (most often: a missing file or a different
-`NFSC.exe`).
+- **Need for Speed Carbon (PC, version 1.4)** — exact unwrapped `NFSC.exe`:
+  - Size: `7,217,152` bytes
+  - SHA-256: `baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3`
+- **PlayStation Vita** with HENkaku / Ensō and [VitaShell](https://github.com/TheOfficialFloW/VitaShell)
+- **Storage**: ~5.5 GB free on `ux0:` (~4.5 GB without `MOVIES/`)
+- **[CapUnlocker](https://github.com/GrapheneCt/CapUnlocker)** (strongly recommended): unlocks the fourth CPU core for background streaming/audio/render work
+- **[PSVshell](https://github.com/Electry/PSVshell)** (strongly recommended): set CPU to 500 MHz (or configure `cpu_clock=500` in `nfscvita.cfg`)
 
-The first start takes a while (shaders and the profile are set up). Saves go to `ux0:data/NFSCVITA/save/`.
+### Vita Setup
 
-## Controls
+1. Build `NFSCVita.vpk` (see [Build](#build)) and install it via VitaShell.
+2. Copy the full contents of your PC *Need for Speed Carbon* installation into `ux0:data/NFSCVITA/`:
 
-The default layout follows [NFSUG2_VITA](https://github.com/danos-x5/NFSUG2_VITA). It can be changed on the game's
-Controls screen; a changed layout is kept and saved with the profile.
+```text
+ux0:data/NFSCVITA/
+├── NFSC.exe           # PC v1.4 executable (verified by SHA-256 at startup)
+├── GLOBAL/
+├── CARS/
+├── TRACKS/
+├── SOUND/
+├── MOVIES/            # Optional: place converted .mp4 cutscenes here for HW playback
+├── nfscvita.cfg       # Optional: user settings (key=value)
+└── save/              # Created automatically for profiles and saves
+```
 
-### Driving
+3. Install [CapUnlocker](https://github.com/GrapheneCt/CapUnlocker) and launch **NFS Carbon** from LiveArea.
 
-| Button | Action |
-|--------|--------|
-| R | Gas |
-| L | Brake / reverse |
-| Left stick | Steer |
-| Cross | Handbrake |
-| Circle | Nitrous |
-| Triangle / Square | Shift up / down |
-| D-pad down | Speedbreaker |
-| D-pad left | Crew |
-| D-pad up | Engage event |
-| Rear touch, lower left | Look back |
-| Rear touch, lower right | Change camera |
-| Select | Reset car |
-| Start | Pause |
+If the game exits immediately on startup, inspect `ux0:data/NFSCVITA/nfscvita.log` for the exact cause (typically a missing file or an unsupported `NFSC.exe` hash).
 
-### Menus
+### Optional: Hardware-Decoded Movies
 
-| Button | Action |
-|--------|--------|
-| D-pad / left stick | Move |
-| Cross | Select |
-| Circle | Back |
-| L / R, Square / Triangle | The menu's extra functions |
-| Start | Start |
+The game's original VP6 software decoder is too slow for real-time playback on Vita. This fork includes `tools/convert_movies.py` to transcode Carbon's `.vp6` cutscenes (including 6-channel EA `adpcm_ea_r3` audio downmixed cleanly to stereo AAC) into `960x480` H.264 Main@L3.1 `.mp4` files decoded by Vita's `SceAvPlayer` hardware:
 
-### Maps, mouse menus and text entry
+```powershell
+python tools/convert_movies.py --in "<NFSC>/MOVIES" --out "work/movies_mp4" --jobs 4
+```
 
-In the front end and in menus or maps opened while playing (never while driving):
+Copy the resulting `.mp4` files into `ux0:data/NFSCVITA/MOVIES/`. Missing `.mp4` files are skipped cleanly when `hw_movies=on` and `movie_software_fallback=off`.
 
-| Input | Action |
-|-------|--------|
-| Rear touch | The cursor: the whole rear panel stands for the screen, the cursor goes where your finger is |
-| Rear touch, short tap | Click (select a race on the map) |
-| Right stick | Move the cursor |
-| Finger at the rear panel's edge (or right stick against it) | Scroll the world map that way |
-| L / R | Zoom the world map |
+## Usage
 
-Text fields (profile name and others) open the Vita's keyboard by themselves; the typed text goes into the game.
-Select + Triangle opens the keyboard by hand.
+Create or edit `ux0:data/NFSCVITA/nfscvita.cfg` using one `key=value` entry per line (`#` starts a comment). Example tuned configuration:
 
-## Settings
+```ini
+# Recommended 500 MHz + CapUnlocker profile
+cpu_clock=500
+frame_rate=30
+gfx_detail=low
+scenery_scale=0.5
+missing_lod_min_size=24
+car_reflections=on
+carbon_bloom=on
+fast_track_stream=on
+hw_movies=on
+button_prompts=vita
+ps2_layout=on
+digital_gas=on
+speaker_eq=on
+audio_boost=4.5
+offline_online=on
+```
 
-Settings go in `ux0:data/NFSCVITA/nfscvita.cfg`, one `name=value` per line (create the file if it does not exist).
-Lines starting with `#` are comments.
+### Controls
 
-| Setting | Values | Effect |
-|---------|--------|--------|
-| `cpu_clock` | `0` (default), `333`, `444`, `500` | `0` leaves the CPU clock to PSVshell; the others set it at start |
-| `gfx_detail` | `low` (default), `medium`, `high` | The game's Level of Detail preset (higher is slower) |
-| `scenery_scale` | `0.5` (default) to `1` | Small or distant scenery is skipped earlier below `1` (the game's own value); faster |
-| `car_reflections` | `on` (default), `off` | The car environment pass; off is faster but cars look flat in dark streets |
-| `frame_rate` | `30` (default), `60` | Frame cap |
-| `skip_movies` | `on` (default), `off` | Movies are slow and grey in this version, so they are skipped |
-| `audio_max_rate` | `24000` (default), up to `48000` | Mixing rate; higher sounds better and costs speed |
-| `rear_touch` | `on` (default), `off` | Rear touch inputs (look back, camera, the map and menu cursor) |
-| `ug2_layout` | `on` (default), `off` | The Vita button layout above, or the game's generic controller layout |
-| `use_core3` | `on` (default), `off` | Use the fourth core when CapUnlocker opens it |
-| `stream_track_kb` | `46000` (default) | Size of the track streaming pool in KB; larger can crash at the career start |
-| `console_log` | `off` (default), `on` | Also print the log to a debug console |
+Two built-in layouts are available (`ug2_layout=on` by default, or `ps2_layout=on` for a classic PlayStation 2 layout). Custom remaps made on the in-game **Controls** screen are saved with your profile.
 
-## Known issues
+#### Driving
 
-- About 20 fps in races and free roam at 500 MHz with CapUnlocker (the CPU is the limit; see [docs/STATUS.md](docs/STATUS.md) for the work on
-  it).
-- Movies are skipped: the game's VP6 decoder is too slow on the Vita in this version.
-- Memory is tight: Carbon's PC streaming pools are larger than the Vita's memory. The pools are shrunk, which can
-  make the world fill in late after a fast move into a new area. Report crashes with the log, please.
-- Only the career start (prologue into the first free roam), races and free roam have been tested so far; later
-  parts of the career are untested.
-- No online play.
-- Only the one version 1.4 `NFSC.exe` above is supported.
+| Action | Default (`ug2_layout=on`) | PS2 Layout (`ps2_layout=on`) |
+|---|---|---|
+| Gas | `R` | `Cross` |
+| Brake / Reverse | `L` | `Square` |
+| Steer | Left stick | Left stick |
+| Handbrake | `Cross` | `Circle` |
+| Nitrous | `Circle` | `L` |
+| Speedbreaker | D-pad Down | `R` |
+| Crew | D-pad Left | `Triangle` |
+| Engage Event / Shop | D-pad Up | D-pad Up |
+| Shift Up / Down | `Triangle` / `Square` | Unbound (automatic) |
+| World Map / SMS | — | D-pad Left / D-pad Right |
+| Change Camera | Rear touch (lower right) | Rear touch (upper left) |
+| Look Back | Rear touch (lower left) | Rear touch (lower left) |
+| Reset Car | `Select` | `Select` |
+| Pause | `Start` | `Start` |
 
-When reporting a bug, attach `ux0:data/NFSCVITA/nfscvita.log` (and any `ux0:data/psp2core-*.psp2dmp` crash dump).
+#### Menus, World Map, and Text Entry
+
+- **Navigate:** D-pad or Left stick
+- **Accept / Back:** `Cross` / `Circle` (or `Cross` / `Triangle` with `ps2_layout=on`)
+- **World map & menu cursor:** Rear touch pad (short tap to click, hold near edge to pan) or Right stick; `L` / `R` zoom the world map
+- **On-screen keyboard:** Opens automatically on text fields, or manually via `Select + Triangle`
+
+## Configuration
+
+All known keys are defined in [src/platform/config.cpp](src/platform/config.cpp). The most useful user-facing settings:
+
+| Setting | Default | Options / Range | Description |
+|---|---|---|---|
+| `cpu_clock` | `0` | `0`, `333`, `444`, `500` | `0` defers to PSVshell; non-zero sets ARM clock at startup |
+| `frame_rate` | `30` | `30`, `60` | Presentation VBlank target |
+| `sim_hz` | `60` | integer | Physics/simulation tick rate |
+| `gfx_detail` | `low` | `low`, `medium`, `high` | Game LOD preset |
+| `world_detail` | `-1` | `-1` (auto) or integer | Override world geometry detail level |
+| `scenery_scale` | `0.5` | `0.5` – `1.0` | Distance/size cull factor for background scenery |
+| `missing_lod_min_size` | `24` | integer | Rescues large world entities/buildings missing lower LODs |
+| `car_reflections` | `on` | `on` / `off` | Single-pass environment reflections on vehicles |
+| `road_reflections` | `off` | `on` / `off` | Road specular reflection pass |
+| `carbon_bloom` | `on` | `on` / `off` | Carbon post-process bloom shader |
+| `bloom_scale` | `0.85` | `0.0` – `4.0` | Bloom intensity multiplier |
+| `fast_track_stream` | `on` | `on` / `off` | Accelerated TrackStreamer + pinned `.bun` file descriptors |
+| `hw_movies` | `on` | `on` / `off` | Hardware `SceAvPlayer` playback for converted `.mp4` movies |
+| `skip_movies` | `off` | `on` / `off` | Skip all movie playback immediately |
+| `button_prompts` | `vita` | `vita`, `pc` | On-screen button prompt icons |
+| `ps2_layout` | `off` | `on` / `off` | Enable classic PS2 driving/menu layout |
+| `digital_gas` | `on` | `on` / `off` | Smooth digital throttle ramp for Vita face/shoulder buttons |
+| `rear_touch` | `on` | `on` / `off` | Rear touch camera/look-back and menu cursor |
+| `front_touch_triggers` | `off` | `on` / `off` | Optional front-screen corner trigger zones |
+| `speaker_eq` | `on` | `on` / `off` | Built-in EQ curve tuned for PS Vita speakers |
+| `audio_boost` | `4.5` | float | Output volume gain multiplier |
+| `offline_online` | `on` | `on` / `off` | Local loopback EA Nation server for offline menu access |
+| `use_core3` | `on` | `on` / `off` | Enable 4th core worker when CapUnlocker is active |
+| `stream_track_kb` | `46000` | integer (KB) | Track streaming pool size |
 
 ## Build
 
-Requirements: Windows 10 or later, [Python 3](https://www.python.org/downloads/), PowerShell (part of Windows), about
-10 GB of free RAM (swap counts) and about 15 GB of disk space. Everything else is downloaded on the first build:
-[VitaSDK](https://vitasdk.org) and [LLVM](https://llvm.org) into `.deps/`, CMake, Ninja and Capstone with pip.
+### Prerequisites
+
+- Windows 10/11 with PowerShell and [Python 3](https://www.python.org/downloads/)
+- ~10 GB free RAM (pagefile included) and ~15 GB free disk space
+- First build automatically fetches pinned [VitaSDK](https://vitasdk.org/), [LLVM/Clang](https://llvm.org/), CMake, Ninja, and Capstone into `.deps/` and `.pydeps/`
+
+### First Full Build
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\build.ps1 -Game "<folder with NFSC.exe>"
 ```
 
-The result is `build-release-clang/NFSCVita.vpk`. The first build translates `NFSC.exe` and the audio banks
-(`SOUND/**/*.abk`) into C++ (`src/nfsc/generated/`, about an hour) and compiles it; later builds only rebuild what
-changed. The build options are described at the top of `tools/build.ps1`.
+The first build translates `NFSC.exe` and `SOUND/**/*.abk` into `src/nfsc/generated/` (~45–60 min) and links `build-release-clang/NFSCVita.vpk` (or `build-release-clangpgo/NFSCVita.vpk` when a `.profdata` PGO profile is present).
 
-- The recompiled code is generated from your own `NFSC.exe`; no game code or data is in this repository.
-- The VPK on the Releases page has the game's logo and art on its icon and LiveArea. The images in this repository
-  are plain ones (the game's name as text); to make the logo ones from your game files, run
-  `python -I tools/vita/livearea_art.py "<game folder>"` before building (into `sce_sys/game/`, which the build
-  prefers and git ignores), or add `--vpk NFSCVita.vpk` to put them into a built VPK.
-- Shaders ship prebuilt in `shaders/gxp/` (compiled on a Vita with `tools/shadercomp.ps1`).
-- Testing over Wi-Fi: `tools/vita.ps1` uploads a build to a Vita running
-  [vitacompanion](https://github.com/devnoname120/vitacompanion) and fetches the log (set `$env:VITA_IP`, for example
-  in `tools/env.local.ps1`).
+### Fast Incremental Rebuild (Runtime Changes Only)
+
+When editing runtime C++ sources without changing the recompiler or game inputs:
+
+```powershell
+cmake --build build-release-clangpgo --parallel
+```
+
+- **LiveArea art:** Generate official-style icons from your own game files with `python -I tools/vita/livearea_art.py "<game folder>"` (writes to git-ignored `sce_sys/game/`).
+- **Shaders:** Prebuilt `.gxp` binaries live in `shaders/gxp/` (compiled on Vita via `tools/shadercomp.ps1`).
+- **Wi-Fi deploy:** Set `$env:VITA_IP` in `tools/env.local.ps1` and use `tools/vita.ps1` with [vitacompanion](https://github.com/devnoname120/vitacompanion).
+
+### Repository Layout
 
 | Path | Contents |
-|------|----------|
-| `include/` | virtual x86 CPU, runtime, Win32 and platform headers |
-| `src/lib/` | runtime: guest memory, threads, Win32, C runtime, Direct3D 9 and D3DX, DirectSound |
-| `src/platform/` | Vita backend: GXM renderer, audio, input, sync, logging, profiler |
-| `src/nfsc/` | Carbon: entry point, controls, audio thread, audio bank code, native replacements of game functions |
-| `src/nfsu/` | UG1VITA's Underground code, kept for reference; not built |
-| `shaders/` | Cg shaders and compiled binaries |
-| `tools/recompiler/` | the static recompiler (x86 to C++) and the audio bank translator |
-| `tools/` | build, test and profiling scripts |
-| `docs/` | development log ([STATUS.md](docs/STATUS.md)), notes on imports, testing and the other ports |
+|---|---|
+| `include/` | Virtual x86 CPU, runtime, Win32/D3D9/Winsock, and platform headers |
+| `src/lib/` | Runtime core: guest memory, threads, Win32, CRT, D3D9/D3DX, DirectSound, Winsock |
+| `src/platform/` | Vita backend: `sceGxm` renderer, audio mixer, input, sync, logging, profiler |
+| `src/nfsc/` | Carbon integration: entry point, controls, prompts, hardware movies, offline EA Nation, ARM/NEON native kernels |
+| `shaders/` | Cg shader sources and compiled `.gxp` programs |
+| `tools/recompiler/` | Static x86→C++ recompiler and audio bank translator |
+| `tools/` | Build, movie conversion (`convert_movies.py`), shader compilation, and Vita deploy scripts |
+| `docs/` | Engineering log ([STATUS.md](docs/STATUS.md)), release notes, imports, and testing docs |
+
+## Known Issues
+
+- **Frame rate:** Typically 21–29.5 FPS in free roam and pursuits at 500 MHz with CapUnlocker, dropping to ~19 FPS in heavy 8-car Race Wars events (CPU-bound).
+- **Memory headroom:** Carbon's PC streaming pools exceed the Vita's available RAM and are downsized to fit. Although GXM render-target recovery and garage `FeCarSelect` OOM fallback fixes are included, extreme rapid streaming or long sessions remain tight on memory.
+- **Cutscenes require conversion:** Original `.vp6` videos must be converted with `tools/convert_movies.py` into `.mp4` files under `ux0:data/NFSCVITA/MOVIES/` for hardware playback; unconverted movies are skipped by default.
+- **Executable version:** Only the exact PC v1.4 `NFSC.exe` SHA-256 listed above is supported.
+- **Online play:** `offline_online=on` emulates local EA Nation endpoints for offline menu access only; real internet multiplayer is not supported.
 
 ## Credits
 
-- [NDRWhun](https://github.com/NDRWhun): [UG1VITA](https://github.com/NDRWhun/UG1VITA), the Need for Speed
-  Underground Vita port this one is built on (runtime, recompiler, renderer)
-- [danos-x5](https://github.com/danos-x5): [NFSUG2_VITA](https://github.com/danos-x5/NFSUG2_VITA) (control layout,
-  on-Vita shader compiler, sampling profiler, LiveArea art script, the recompiler's stack-slot optimization, many
-  ideas)
-- [vasist15-source](https://github.com/vasist15-source): [nfs-carbon-mac](https://github.com/vasist15-source/nfs-carbon-mac)
-  (Carbon addresses and data layouts: effects, controls, movies, widescreen)
-- [ThirteenAG](https://github.com/ThirteenAG): [WidescreenFixesPack](https://github.com/ThirteenAG/WidescreenFixesPack)
-  (NFSCarbon.WidescreenFix, MIT: the widescreen values)
+- [Swisha33](https://github.com/Swisha33): [NFSCVita](https://github.com/Swisha33/NFSCVita) upstream port (v0.1.8 base)
+- [NDRWhun](https://github.com/NDRWhun): [UG1VITA](https://github.com/NDRWhun/UG1VITA) (runtime, static recompiler, `sceGxm` renderer)
+- [danos-x5](https://github.com/danos-x5): [NFSUG2_VITA](https://github.com/danos-x5/NFSUG2_VITA) (control layout, on-Vita shader compiler, sampling profiler, LiveArea art tooling, stack-slot optimization)
+- [vasist15-source](https://github.com/vasist15-source): [nfs-carbon-mac](https://github.com/vasist15-source/nfs-carbon-mac) (Carbon addresses and data structures)
+- [ThirteenAG](https://github.com/ThirteenAG): [WidescreenFixesPack](https://github.com/ThirteenAG/WidescreenFixesPack) (widescreen values, MIT)
 - [codepdbh](https://github.com/codepdbh): [nfscarbonpc-androidevolved](https://github.com/codepdbh/nfscarbonpc-androidevolved)
-  (Carbon notes)
-- [Grarak](https://github.com/Grarak): [psp2-tooling](https://github.com/Grarak/psp2-tooling) and
-  [mh3-wii](https://github.com/Grarak/mh3-wii)
-- [GrapheneCt](https://github.com/GrapheneCt): CapUnlocker
+- [Grarak](https://github.com/Grarak): [psp2-tooling](https://github.com/Grarak/psp2-tooling) and [mh3-wii](https://github.com/Grarak/mh3-wii)
+- [GrapheneCt](https://github.com/GrapheneCt): [CapUnlocker](https://github.com/GrapheneCt/CapUnlocker)
 - EA Black Box: *Need for Speed Carbon*
+
+## Contributing
+
+Bug reports, profiling data, and pull requests are welcome via GitHub Issues and Pull Requests on this repository.
+
+- Never commit original game assets, `NFSC.exe`, audio banks, or generated C++ files from `src/nfsc/generated/`.
+- When reporting a crash or regression, attach `ux0:data/NFSCVITA/nfscvita.log` (and `nfscvita.prev.log` or any `ux0:data/psp2core-*.psp2dmp` crash dump) along with your `nfscvita.cfg`.
+- Verify incremental compilation with `cmake --build` (or `-DNFSU_RUNTIME_CHECK=ON` when testing standalone runtime changes) before opening a PR.
 
 ## License
 
-MIT for the port's own code ([LICENSE](LICENSE)); third-party parts: [THIRD_PARTY.md](THIRD_PARTY.md).
+[MIT](LICENSE) © 2026 NDRWhun (UG1VITA) & the NFSCVita contributors. Third-party notices are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
-Unofficial, non-commercial fan port, not affiliated with or endorsed by Electronic Arts. *Need for Speed* and
-*Carbon* are trademarks of Electronic Arts Inc. You must own the game.
+Unofficial, non-commercial fan port, not affiliated with or endorsed by Electronic Arts. *Need for Speed* and *Carbon* are trademarks of Electronic Arts Inc. You must own the game.

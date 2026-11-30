@@ -168,6 +168,8 @@ target_link_libraries(NFSCVita.elf
   SceCommonDialog_stub
   SceAppUtil_stub
   SceAudio_stub
+  SceAvPlayer_stub
+  SceSysmodule_stub
   ScePower_stub
   SceRtc_stub
   SceLibKernel_stub

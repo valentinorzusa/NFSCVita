@@ -10,6 +10,8 @@
 //   007e4b30 race start: unload cars            entry and exit
 // Off (default), each calls the translated body and nothing else.
 
+#include "movies.h"
+#include <lib/memmap.h>
 #include <lib/winapp.h>
 #include <winapi/kernel32.h>
 #include <platform/config.h>
@@ -28,6 +30,7 @@ namespace nfsc
 
 void sub_6997a0_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_6b68d0_guest(win32::WinApplication* app, x86::CPU& cpu);
+void sub_7a7230(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7d7440_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7e6e00_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7e4b30_guest(win32::WinApplication* app, x86::CPU& cpu);
@@ -38,7 +41,10 @@ namespace
 using x86::reg32;
 
 const reg32 QueueCount = 0x00a995dc, DeferredCount = 0x00a995e4, Running = 0x00a995e0;
+const reg32 UnpackCount = 0x00a995d8, IssuedCount = 0x00a99698, IssuedHead = 0x00a99a94, QueuedHead = 0x00a99c40;
+const reg32 GameFlow = 0x00a99bbc;
 const reg32 LoaderFlag = 0x00b7702c, PreviewState = 0x00b76894;
+const reg32 TrackStreamer = 0x00b70650, TrackStreamerBusy = 0x00a995f8;
 const int TraceLines = 30000;
 
 bool tracing()
@@ -84,8 +90,10 @@ void raceStartYield(win32::WinApplication* app, x86::CPU& cpu)
 // open, worker 0 with one job, one issued read, main thread holding the lock for 10+ minutes).
 // Setting pump_yield (default on): once the pump ran PumpSpins times since the last Present and that Present is
 // PumpIdleUs old, each further pass while a job worker (entry 008d6b40) has a job gives up the lock for 200 us.
-const unsigned PumpSpins = 64;
-const uint64_t PumpIdleUs = 100000;
+// Keep PumpIdleUs at 16 ms (down from 100 ms) so blocking waits like TrackStreamer::BlockUntilLoaded (007a7e80)
+// hand the execution lock to the EA IO worker promptly instead of burning 100 ms per stall.
+const unsigned PumpSpins = 16;
+const uint64_t PumpIdleUs = 16000;
 
 bool workerBusy()
 {
@@ -134,6 +142,227 @@ void pumpYield(win32::WinApplication* app, x86::CPU& cpu)
     app->lockContext(cpu);
 }
 
+bool hasReadyLoaderWork(bool includeDeferred)
+{
+    if (rc::ld32(QueueCount) != 0 || rc::ld32(UnpackCount) != 0)
+        return true;
+    if (includeDeferred && rc::ld32(DeferredCount) != 0)
+        return true;
+    const reg32 issued = rc::ld32(IssuedCount);
+    if (issued > 0)
+    {
+        const reg32 head = rc::ld32(IssuedHead);
+        if (head && head != IssuedHead && win32::MemMap::isGuestRange(head + 0x40, 4) && rc::ld32(head + 0x40) != 1)
+            return true;
+    }
+    return issued == 0 && rc::ld32(QueuedHead) != QueuedHead;
+}
+
+bool hasInFlightRead()
+{
+    if (rc::ld32(IssuedCount) == 0)
+        return false;
+    const reg32 head = rc::ld32(IssuedHead);
+    return head && head != IssuedHead && win32::MemMap::isGuestRange(head + 0x40, 4) && rc::ld32(head + 0x40) == 1;
+}
+
+bool trackStreamerActive()
+{
+    const reg32 sections = rc::ld32(TrackStreamer);
+    const int32_t count = int32_t(rc::ld32(TrackStreamer + 4u));
+    const reg32 phase = rc::ld32(TrackStreamer + 0x1f0u);
+    return sections != 0u && count > 0 && phase >= 1u && phase <= 6u;
+}
+
+bool kickTrackStreamer(win32::WinApplication* app, x86::CPU& cpu, x86::reg32 retEsp, bool clearYieldAfterUnload)
+{
+    static bool s_inKick = false;
+    if (s_inKick || rc::ld8(TrackStreamerBusy) != 0u || !trackStreamerActive())
+        return false;
+    if (rc::ld32(TrackStreamer + 0x20u) != 0u)
+        return false;
+    if (!clearYieldAfterUnload && rc::ld8(TrackStreamer + 0x328u) != 0u)
+        return false;
+
+    if (clearYieldAfterUnload)
+        rc::st8(TrackStreamer + 0x328u, 0u);
+
+    const reg32 savedEax = cpu.eax, savedEcx = cpu.ecx, savedEdx = cpu.edx;
+    const reg32 savedEbx = cpu.ebx, savedEbp = cpu.ebp, savedEsi = cpu.esi, savedEdi = cpu.edi;
+    s_inKick = true;
+    ++s_depth;
+    cpu.ecx = TrackStreamer;
+    cpu.esp = retEsp - 4u; // thiscall 0-arg: callee's ret pops this return-address slot
+    sub_7a7230(app, cpu);
+    --s_depth;
+    s_inKick = false;
+    cpu.eax = savedEax;
+    cpu.ecx = savedEcx;
+    cpu.edx = savedEdx;
+    cpu.ebx = savedEbx;
+    cpu.ebp = savedEbp;
+    cpu.esi = savedEsi;
+    cpu.edi = savedEdi;
+    cpu.esp = retEsp;
+    return true;
+}
+
+// Settings fast_car_load (default on) & fast_track_stream (default on):
+// 1. Carbon's main loader pump 0x006b68d0 completes at most 1 QueuedFile and unpacks 1 ResourceFile per call, so in
+//    menus/loading screens cars took 5-12 s at 30 fps. Drain multiple ready passes within a per-frame time budget.
+// 2. Carbon's main loop calls TrackStreamer::ServiceStreaming (0x007a7230) AFTER 0x006b68d0, creating a 45 ms
+//    inter-frame bubble on every 2-section wave, plus another 45 ms stall via [TrackStreamer+0x328] after unloads.
+//    During distant busted cutscenes (GameFlow==6 with [TrackStreamer+0x1fb]==1, >=30 m camera jump) and loading
+//    screens (GameFlow 1/4/5), kick TrackStreamer between waves, clear +0x328, and yield 250 us slices for in-flight
+//    SD reads so the map loads 3-5x faster. During normal driving, kick TrackStreamer to issue the next wave's SD read
+//    in the same frame (no IO sleep/yield -> zero FPS cost).
+void fastCarLoadPump(win32::WinApplication* app, x86::CPU& cpu)
+{
+    static pf::LazyBool s_onSetting;
+    static pf::LazyBool s_trackSetting;
+    const bool fastCar = s_onSetting.get("fast_car_load", true);
+    const bool fastTrack = s_trackSetting.get("fast_track_stream", true);
+    if ((!fastCar && !fastTrack) || s_raceStartWait || nfsc::movies::isPlaying())
+        return;
+
+    // Log car load durations in the front end (LoaderFlag 0 -> 1 -> 0).
+    static bool s_trackingCar = false;
+    static uint64_t s_carStartUs = 0;
+    static uint32_t s_carExtraPasses = 0;
+    const reg32 flow = rc::ld32(GameFlow);
+    const bool frontEnd = flow == 3u;
+    const bool loadingScreen = (flow == 1u || flow == 4u || flow == 5u);
+    const bool carLoading = rc::ld32(LoaderFlag) != 0;
+    if (frontEnd && carLoading && !s_trackingCar)
+    {
+        s_trackingCar = true;
+        s_carStartUs = pf::ticksUs();
+        s_carExtraPasses = 0;
+    }
+    else if (s_trackingCar && (!carLoading || !frontEnd))
+    {
+        const uint32_t ms = uint32_t((pf::ticksUs() - s_carStartUs) / 1000);
+        if (ms >= 50)
+            pf::logInfo("fast_car_load: car loaded in %u ms (%u extra pump passes)", unsigned(ms),
+                        unsigned(s_carExtraPasses));
+        s_trackingCar = false;
+    }
+
+    // Track distant teleport streaming (e.g. busted cutscene jumping >= 30 m across Palmont City).
+    static bool s_trackingTeleport = false;
+    static uint64_t s_tpStartUs = 0;
+    static uint32_t s_tpPasses = 0, s_tpKicks = 0;
+    const bool tsActive = fastTrack && trackStreamerActive();
+    const bool tsTeleport = tsActive && rc::ld8(TrackStreamer + 0x1fbu) != 0u;
+    if (tsTeleport && !s_trackingTeleport)
+    {
+        s_trackingTeleport = true;
+        s_tpStartUs = pf::ticksUs();
+        s_tpPasses = 0;
+        s_tpKicks = 0;
+    }
+    else if (s_trackingTeleport && !tsTeleport)
+    {
+        const uint32_t ms = uint32_t((pf::ticksUs() - s_tpStartUs) / 1000);
+        if (ms >= 50)
+            pf::logInfo("fast_track_stream: teleport map loaded in %u ms (%u pump passes, %u stream kicks)",
+                        unsigned(ms), unsigned(s_tpPasses), unsigned(s_tpKicks));
+        s_trackingTeleport = false;
+    }
+
+    const bool anyWork = (fastCar && (carLoading || rc::ld32(IssuedCount) != 0 || rc::ld32(QueuedHead) != QueuedHead
+                                      || rc::ld32(UnpackCount) != 0))
+                      || tsActive;
+    if (!anyWork)
+        return;
+
+    static uint64_t s_budgetFrame = 0;
+    static uint64_t s_frameBoostUs = 0;
+    static uint32_t s_framePasses = 0;
+    static uint32_t s_frameTrackKicks = 0;
+    const uint64_t frame = win32::lastFrameUs();
+    if (frame != s_budgetFrame)
+    {
+        s_budgetFrame = frame;
+        s_frameBoostUs = 0;
+        s_framePasses = 0;
+        s_frameTrackKicks = 0;
+    }
+
+    const bool urgentStream = frontEnd || loadingScreen || tsTeleport;
+    const uint64_t budgetUs = tsTeleport ? 24000u : (urgentStream ? 18000u : 5000u);
+    const uint32_t maxPasses = urgentStream ? 48u : 12u;
+    const uint32_t maxTrackKicks = urgentStream ? 24u : 2u;
+    const x86::reg32 retEsp = cpu.esp;
+
+    while (!cpu.terminate && s_frameBoostUs < budgetUs && s_framePasses < maxPasses)
+    {
+        const uint64_t t0 = pf::ticksUs();
+        const bool curCarLoading = rc::ld32(LoaderFlag) != 0;
+        const bool curTsActive = fastTrack && trackStreamerActive();
+        const bool curTsTeleport = curTsActive && rc::ld8(TrackStreamer + 0x1fbu) != 0u;
+        const bool curUrgent = frontEnd || loadingScreen || curTsTeleport;
+        if (hasReadyLoaderWork(frontEnd && curCarLoading))
+        {
+            cpu.esp = retEsp - 4; // cdecl 0-arg call: callee's ret pops this return-address slot
+            ++s_depth;
+            sub_6b68d0_guest(app, cpu);
+            --s_depth;
+            cpu.esp = retEsp;
+            ++s_framePasses;
+            if (s_trackingCar)
+                ++s_carExtraPasses;
+            if (s_trackingTeleport)
+                ++s_tpPasses;
+            s_frameBoostUs += pf::ticksUs() - t0;
+        }
+        else if (curTsActive && s_frameTrackKicks < maxTrackKicks && rc::ld32(TrackStreamer + 0x20u) == 0u
+                 && rc::ld32(IssuedCount) == 0u && rc::ld32(QueuedHead) == QueuedHead
+                 && kickTrackStreamer(app, cpu, retEsp, curUrgent))
+        {
+            ++s_frameTrackKicks;
+            if (s_trackingTeleport)
+                ++s_tpKicks;
+            s_frameBoostUs += pf::ticksUs() - t0;
+            // If TrackStreamer just unloaded sections it sets +0x328=1; during urgent loads let the next pass
+            // immediately allocate & queue into the freed space. Otherwise if no new work was queued, stop spinning.
+            const bool unloadedWait = curUrgent && rc::ld8(TrackStreamer + 0x328u) != 0u;
+            if (!unloadedWait && !hasReadyLoaderWork(frontEnd && curCarLoading) && !hasInFlightRead()
+                && rc::ld32(TrackStreamer + 0x20u) == 0u)
+                break;
+        }
+        else if (curUrgent && (curCarLoading || curTsActive || rc::ld32(QueuedHead) != QueuedHead)
+                 && hasInFlightRead() && app->holdsContext(cpu))
+        {
+            app->unlockContext(cpu);
+            pf::sleepUs(250);
+            app->lockContext(cpu);
+            s_frameBoostUs += pf::ticksUs() - t0;
+        }
+        else
+        {
+            break;
+        }
+    }
+
+    if (s_trackingCar && rc::ld32(LoaderFlag) == 0)
+    {
+        const uint32_t ms = uint32_t((pf::ticksUs() - s_carStartUs) / 1000);
+        if (ms >= 50)
+            pf::logInfo("fast_car_load: car loaded in %u ms (%u extra pump passes)", unsigned(ms),
+                        unsigned(s_carExtraPasses));
+        s_trackingCar = false;
+    }
+    if (s_trackingTeleport && !(fastTrack && trackStreamerActive() && rc::ld8(TrackStreamer + 0x1fbu) != 0u))
+    {
+        const uint32_t ms = uint32_t((pf::ticksUs() - s_tpStartUs) / 1000);
+        if (ms >= 50)
+            pf::logInfo("fast_track_stream: teleport map loaded in %u ms (%u pump passes, %u stream kicks)",
+                        unsigned(ms), unsigned(s_tpPasses), unsigned(s_tpKicks));
+        s_trackingTeleport = false;
+    }
+}
+
 }
 
 namespace native
@@ -163,6 +392,7 @@ void sub_6b68d0(win32::WinApplication* app, x86::CPU& cpu)
     {
         raceStartYield(app, cpu);
         pumpYield(app, cpu);
+        fastCarLoadPump(app, cpu);
     }
     if (work && tracing())
         pf::logInfo("load_trace: run depth %d done | queue %u deferred %u flag %u", s_depth,

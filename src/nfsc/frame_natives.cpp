@@ -54,17 +54,43 @@ namespace native
 void sub_72e460(win32::WinApplication* app, x86::CPU& cpu)
 {
     const int interval = envmapInterval();
-    if (interval > 1 && rc::ld32(InEnvLoop) == 1)
+    if (rc::ld32(InEnvLoop) == 1)
     {
+        const reg32 envLevel = rc::ld32(0x00a65340u);
         const reg32 view = rc::ld32(cpu.esp + 4);
         const reg32 offset = view - FirstFaceView;
         if (offset < FaceViewStride * FaceCount && offset % FaceViewStride == 0)
         {
             const uint32_t face = offset / FaceViewStride;
-            if (face % uint32_t(interval) != g_presentedFrames % uint32_t(interval))
+            // Carbon's own envmap scheduler (00721a68, table 0xa63b18):
+            //   level 1 (Low):    1 face/frame ([0xab0a78] % 6) via [view + 0xc]. Skipping on g_presentedFrames %
+            //                     interval phase-collided with Carbon's counter and starved all 6 faces (black
+            //                     cubemap / missing car reflections on Low graphics). Never skip level 1!
+            //   level 2 (Medium): faces 3 & 5 every frame plus one of {0,1,2,4} mod 4. Alternate 3 & 5 so every
+            //                     frame draws at most 2 faces without starving {0,1,2,4}.
+            //   level 3 (High):   all 6 faces/frame; throttle with envmap_interval (default 3 -> 2 faces/frame).
+            bool skip = false;
+            if (interval > 1)
+            {
+                if (envLevel >= 3u)
+                    skip = (face % uint32_t(interval)) != (g_presentedFrames % uint32_t(interval));
+                else if (envLevel == 2u && (face == 3u || face == 5u))
+                    skip = ((face == 5u ? 1u : 0u) != (g_presentedFrames & 1u));
+            }
+            if (skip)
             {
                 cpu.esp += 4;   // cdecl: pop the return address only
                 return;
+            }
+            if (rc::ld8(view + 0xcu) != 0)
+            {
+                static reg32 s_lastEnvLevel = 0xffffffffu;
+                if (envLevel != s_lastEnvLevel)
+                {
+                    s_lastEnvLevel = envLevel;
+                    pf::logInfo("envmap: drawing car cubemap at level %u (envmap_interval=%d)",
+                                unsigned(envLevel), interval);
+                }
             }
         }
     }

@@ -56,7 +56,17 @@ NO_RETURN = []
 # Hot x87 leaves (src/nfsc/native_math.cpp, after NFSUG2_VITA's native _ftol2): _ftol2 0x87EAC0, box transform
 # 0x70F0B0, frustum test 0x71B630, square overlap 0x46FCC0. Widescreen hooks (src/nfsc/widescreen.cpp): projection
 # 0x71B780, FEngHud::SetWideScreenMode 0x5D5280, mirror/PiP quad 0x750B30.
-NATIVE_OVERRIDES = [0x8AD305, 0x8AD12E, 0x89F363, 0x87EAC0, 0x70F0B0, 0x71B630, 0x46FCC0, 0x79F9C0,
+NATIVE_OVERRIDES = [0x8AD305, 0x8AD12E, 0x89F363, 0x87EAC0, 0x70F0B0, 0x71B630, 0x46FCC0, 0x79F9C0, 0x79A910,
+                    0x537310, 0x8B074C, 0x89F4F6, 0x8B6D00, 0x8ABBB2, 0x8A1090,  # extra NEON audio DSP kernels (audio_kernels.cpp)
+                    0x727230, 0x79FDB0, 0x79FA60, 0x79AFA0,  # native MeshFlush, SceneryBVH/Cull/List (render_natives.cpp)
+                    0x471050, 0x70E040, 0x70E060, 0x70E880, 0x86B290, 0x86B296, 0x86B29C,  # bStringHash + NEON D3DX math (native_math.cpp)
+                    0x69C5D0, 0x558360, 0x55C830, 0x55DC20,  # JDLZ + texture pack binary search & link fixup (native_math.cpp)
+                    0x4702D0, 0x79B620, 0x79B970, 0x7A03E0,  # 2D polygon/segment visibility section lookup (native_math.cpp)
+                    0x462DC0, 0x4633D0, 0x463480, 0x463A80,  # Attrib::HashMap zero-div lookup (native_math.cpp)
+                    0x7E83E0, 0x403F10, 0x7FC550, 0x817090,  # World ground triangle collision queries (native_math.cpp)
+                    0x406790, 0x6FA390, 0x725C80,  # digital gas + 30Hz susp stabilize (native_math.cpp) + Vita prompts (prompts.cpp)
+                    0x595210, 0x58D670, 0x57F1E0,  # hardware SceAvPlayer movies (movies.cpp)
+                    0x57CF20, 0x57CF80, 0x5A9840, 0x63E540, 0x831040,  # offline EA Nation bots & solo launch (online.cpp)
                     0x71B780, 0x5D5280, 0x750B30, 0x6A83A0,
                     0x6997A0, 0x6B68D0, 0x7D7440, 0x7E6E00, 0x7E4B30,  # load_trace.cpp (diagnostic)
                     0x72E460, 0x46CEC0]  # frame_natives.cpp
@@ -174,6 +184,9 @@ PATCHES = [
     #   mov eax, [0xa631b8] / neg eax / sbb eax, eax / and eax, 0x1ffc000 / add eax, 0x4000
     #   ->  mov eax, [0xc2b404] / 14 nop
     (0x0051f780, 'a1b831a600f7d81bc02500c0ff010500400000', 'a104b4c200' + '90' * 14),
+    # Offline EA Nation (src/nfsc/online.cpp): TitleParameters options at 008345fa (push 0x500 -> push 0x501,
+    # bit 0 = TitleParameters::SSL_OVERRIDE_OFF) so FESL/Theater/Messenger run plaintext over the virtual Winsock.
+    (0x008345fa, '6800050000', '6801050000'),
 ] + WIDESCREEN_PATCHES
 
 # Busy-wait loops: the generated code releases the execution lock there so other guest threads can run.

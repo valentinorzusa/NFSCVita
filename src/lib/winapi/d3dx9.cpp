@@ -559,6 +559,8 @@ int effectSamplerStage(const EffectDraw& effect, uint32_t slot)
         return slot == 0 ? 0 : -1;
     if (effect.kind == EffectKindCarbonCar)
         return slot == 0 ? int(effect.pass) : -1;   // the stage of DIFFUSEMAP_SAMPLER (FxEffect::record)
+    if (effect.kind == EffectKindCarbonCarReflect)
+        return slot == 0 ? int(effect.pass) : (slot == 1 && effect.pad[0] < render::MaxSamplers ? int(effect.pad[0]) : -1);
     if (effect.kind == EffectKindCarbonMask || effect.kind == EffectKindCarbonSky)
         return slot < 2 ? int(slot) : -1;
     const EffectKind kind = effect.kind < EffectCount ? EffectKind(effect.kind) : EffectFilter;
@@ -599,16 +601,59 @@ void carbonBlockDestroy(uint16_t id)
 
 void carbonBlockStore(Device* device, uint16_t id, CarbonSlot slot, const float* data, uint32_t n)
 {
-    if (id >= s_blocks.size() || !s_blocks[id] || slot >= CarbonSlotCount)
+    if (__builtin_expect(id >= s_blocks.size() || !s_blocks[id] || slot >= CarbonSlotCount, 0))
         return;
     Values& v = *s_blocks[id];
     const int p = s_carbonSlots[slot];
     const uint32_t sub = s_carbonSlotOffsets[slot];
-    n = n < s_params[p].floats - sub ? n : s_params[p].floats - sub;
-    float* to = v.floats.data() + s_offsets[p] + sub;
-    if (sameWords(to, data, n))
+    const uint32_t avail = s_params[p].floats - sub;
+    if (n > avail)
+        n = avail;
+    const uint32_t off = s_offsets[p] + sub;
+    uint32_t* to = reinterpret_cast<uint32_t*>(v.floats.data() + off);
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(data);
+    if (n == 4)
+    {
+        const uint32_t a0 = src[0], a1 = src[1], a2 = src[2], a3 = src[3];
+        if (((to[0] ^ a0) | (to[1] ^ a1) | (to[2] ^ a2) | (to[3] ^ a3)) == 0)
+            return;
+        to[0] = a0; to[1] = a1; to[2] = a2; to[3] = a3;
+        Stream* stream = device ? device->stream() : nullptr;
+        if (!stream || v.dirty) { v.markDirty(); return; }
+        uint32_t* w = stream->append(6);
+        w[0] = CmdValues | uint32_t(id) << 8;
+        w[1] = off | (4u << 16);
+        w[2] = a0; w[3] = a1; w[4] = a2; w[5] = a3;
         return;
-    memcpy(to, data, n * 4);
+    }
+    if (n == 16)
+    {
+        uint32_t diff = 0;
+        for (uint32_t i = 0; i < 16; ++i)
+            diff |= (to[i] ^ src[i]);
+        if (diff == 0)
+            return;
+        Stream* stream = device ? device->stream() : nullptr;
+        if (!stream || v.dirty)
+        {
+            memcpy(to, src, 64);
+            v.markDirty();
+            return;
+        }
+        uint32_t* w = stream->append(18);
+        w[0] = CmdValues | uint32_t(id) << 8;
+        w[1] = off | (16u << 16);
+        for (uint32_t i = 0; i < 16; ++i)
+        {
+            const uint32_t x = src[i];
+            to[i] = x;
+            w[2 + i] = x;
+        }
+        return;
+    }
+    if (sameWords(to, src, n))
+        return;
+    memcpy(to, src, n * 4);
     Stream* stream = device ? device->stream() : nullptr;
     if (!stream || v.dirty)
     {
@@ -617,8 +662,8 @@ void carbonBlockStore(Device* device, uint16_t id, CarbonSlot slot, const float*
     }
     uint32_t* w = stream->append(2 + n);
     w[0] = CmdValues | uint32_t(id) << 8;
-    w[1] = (s_offsets[p] + sub) | n << 16;
-    memcpy(w + 2, to, n * 4);
+    w[1] = off | n << 16;
+    memcpy(w + 2, src, n * 4);
 }
 
 // Carbon world draw with the projected headlight (cworldhl programs): the pass projects it (its colour scale, stored
@@ -690,6 +735,16 @@ void effectBinding(const EffectDraw& effect, const float* own, const float* shar
         b.fragmentProgram = render::FpCCar;
         b.samplerCount = 1;
         b.samplers[0] = samplerOf(render::AddressWrap, true);
+        b.deviceStates = true;
+        return;
+    }
+    if (effect.kind == EffectKindCarbonCarReflect)
+    {
+        b.vertexProgram = render::VpCCarReflect;
+        b.fragmentProgram = render::FpCCarReflect;
+        b.samplerCount = 2;
+        b.samplers[0] = samplerOf(render::AddressWrap, true);
+        b.samplers[1] = samplerOf(render::AddressClamp, true);
         b.deviceStates = true;
         return;
     }
@@ -828,6 +883,35 @@ void effectVertexConstants(const EffectDraw& effect, const float* own, const flo
         memcpy(c.flakes, own + s_offsets[PTextureOffset], sizeof(c.flakes));
         return;
     }
+    if (effect.kind == EffectKindCarbonCarReflect)
+    {
+        render::CCarReflectVertexConstants& c = *reinterpret_cast<render::CCarReflectVertexConstants*>(out);
+        memcpy(c.wvp, own + s_offsets[PWorldViewProj], sizeof(c.wvp));
+        memcpy(c.harmonic, own + s_offsets[PHarmonicCoeff], sizeof(c.harmonic));
+        memcpy(c.localEyePos, own + s_offsets[PLocalEyePos], sizeof(c.localEyePos));
+        memcpy(c.diffuseMin, own + s_offsets[PSpecularMin], sizeof(c.diffuseMin));
+        memcpy(c.diffuseRange, own + s_offsets[PSpecularRange], sizeof(c.diffuseRange));
+        memcpy(c.powers, own + s_offsets[PEnvmapMin], sizeof(c.powers));
+        memcpy(c.clampAndScales, own + s_offsets[PEnvmapRange], sizeof(c.clampAndScales));
+        memcpy(c.flakes, own + s_offsets[PTextureOffset], sizeof(c.flakes));
+        memcpy(c.worldView, own + s_offsets[PWorldView], sizeof(c.worldView));
+        static pf::LazyFloat s_carReflectScale_setting;
+        const float k = s_carReflectScale_setting.get("car_reflect_scale", 0.60f, 0.0f, 3.0f);
+        const float* envMin = own + s_offsets[PDiffuseMin];
+        const float* envRange = own + s_offsets[PDiffuseRange];
+        const float* clampScales = own + s_offsets[PEnvmapRange];
+        const float clampY = std::max(0.0f, std::min(1.0f, clampScales[1]));
+        const float envScale = clampY * clampScales[3];
+        for (int i = 0; i < 3; ++i)
+        {
+            const float lo = std::max(0.0f, std::min(1.0f, envMin[i]));
+            const float hi = std::max(0.0f, std::min(1.0f, envMin[i] + envRange[i] * envScale));
+            c.envmapMin[i] = k * lo;
+            c.envmapRange[i] = k * (hi - lo);
+        }
+        c.envmapMin[3] = c.envmapRange[3] = 0.0f;
+        return;
+    }
     if (effect.kind == EffectKindCarbonWorld && carbonHeadlight(own))
     {
         render::CWorldHeadlightVertexConstants& c = *reinterpret_cast<render::CWorldHeadlightVertexConstants*>(out);
@@ -909,6 +993,19 @@ void effectVertexConstants(const EffectDraw& effect, const float* own, const flo
 
 bool effectCarDiffuseAlpha(const EffectDraw& effect, const float* own, const float* shared, float* lowest)
 {
+    if (effect.kind == EffectKindCarbonCar || effect.kind == EffectKindCarbonCarReflect)
+    {
+        // ccar_v: s = min(pow(ndv, powers.x), clampScales.x) * clampScales.z, vDiffuse.a = diffuseMin.w + s * diffuseRange.w.
+        const float minA = (own + s_offsets[PSpecularMin])[3];
+        const float rangeA = (own + s_offsets[PSpecularRange])[3];
+        const float* clampScales = own + s_offsets[PEnvmapRange];
+        if (!(minA == minA) || !(rangeA == rangeA) || !(clampScales[0] >= 0.0f) || !(clampScales[2] >= 0.0f))
+            return false;
+        const float maxS = clampScales[0] * clampScales[2];
+        const float a = rangeA >= 0.0f ? minA : (minA + maxS * rangeA);
+        *lowest = a < 0.0f ? 0.0f : a > 1.0f ? 1.0f : a;
+        return true;
+    }
     const View v(effect, own, shared);
     if (v.kind != EffectCar)
         return false;
@@ -918,6 +1015,37 @@ bool effectCarDiffuseAlpha(const EffectDraw& effect, const float* own, const flo
         return false;
     const float a = 0.5f * (min + 0.01f * range);
     *lowest = a < 0.0f ? 0.0f : a > 1.0f ? 1.0f : a;
+    return true;
+}
+
+bool effectCarbonWorldAlpha(const float* own, float* overrideFlag, float* overrideAlpha)
+{
+    if (!own)
+        return false;
+    const float* pb = own + s_offsets[PDiffuseMin];
+    if (!(pb[2] >= 0.0f && pb[2] <= 1.0f) || !(pb[3] == pb[3]))
+        return false;
+    *overrideFlag = pb[2];
+    *overrideAlpha = pb[3];
+    return true;
+}
+
+bool effectCarReflectEmpty(const float* own)
+{
+    if (!own)
+        return true;
+    const float* envMin = own + s_offsets[PDiffuseMin];
+    const float* envRange = own + s_offsets[PDiffuseRange];
+    const float* clampScales = own + s_offsets[PEnvmapRange];
+    const float clampY = std::max(0.0f, std::min(1.0f, clampScales[1]));
+    const float envScale = clampY * clampScales[3];
+    for (int i = 0; i < 3; ++i)
+    {
+        const float lo = std::max(0.0f, std::min(1.0f, envMin[i]));
+        const float hi = std::max(0.0f, std::min(1.0f, envMin[i] + envRange[i] * envScale));
+        if (lo > 0.002f || hi > 0.002f)
+            return false;
+    }
     return true;
 }
 
@@ -949,10 +1077,11 @@ void effectFragmentConstants(const EffectDraw& effect, const float* own, const f
                4 * sizeof(float));
         return;
     }
-    if (effect.kind == EffectKindCarbonCar)
+    if (effect.kind == EffectKindCarbonCar || effect.kind == EffectKindCarbonCarReflect)
     {
-        memcpy(reinterpret_cast<render::CCarFragmentConstants*>(out)->vinylScales, own + s_offsets[PHeadlightColor],
-               4 * sizeof(float));
+        render::CCarFragmentConstants& c = *reinterpret_cast<render::CCarFragmentConstants*>(out);
+        memcpy(c.vinylScales, own + s_offsets[PHeadlightColor], 4 * sizeof(float));
+        c.vinylScales[1] = effect.kind == EffectKindCarbonCarReflect ? float(effect.pad[1]) : 0.0f;
         return;
     }
     if (effect.kind == EffectKindCarbonWorld && carbonHeadlight(own))

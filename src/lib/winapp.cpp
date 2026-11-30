@@ -466,6 +466,7 @@ void setForeignCodeResolver(ForeignCodeResolver resolver)
         }
     }
     logGuestStack("caller", s_holderCpu.load(std::memory_order_relaxed));
+    pf::logSync();
     __builtin_trap();
 }
 

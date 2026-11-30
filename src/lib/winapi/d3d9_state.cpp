@@ -1,6 +1,9 @@
 // Fixed-function stage 0 and alpha test resolution of the Direct3D layer: pure functions.
 
 #include <winapi/d3d9_internal.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 namespace win32 { namespace d3d9
 {
@@ -231,6 +234,19 @@ BlendFactorDraw resolveBlendFactor(DWORD src, DWORD dst, DWORD op, DWORD factor,
 
 void multiply(const float* a, const float* b, float* out)
 {
+#ifdef __ARM_NEON
+    const float32x4_t b0 = vld1q_f32(b), b1 = vld1q_f32(b + 4), b2 = vld1q_f32(b + 8), b3 = vld1q_f32(b + 12);
+    for (int i = 0; i < 4; ++i)
+    {
+        const float32x4_t row = vld1q_f32(a + 4 * i);
+        float32x4_t v = vmulq_lane_f32(b0, vget_low_f32(row), 0);
+        v = vmlaq_lane_f32(v, b1, vget_low_f32(row), 1);
+        v = vmlaq_lane_f32(v, b2, vget_high_f32(row), 0);
+        v = vmlaq_lane_f32(v, b3, vget_high_f32(row), 1);
+        vst1q_f32(out + 4 * i, v);
+    }
+    return;
+#endif
     float r[16];
     for (int i = 0; i < 4; ++i)
         for (int j = 0; j < 4; ++j)

@@ -381,6 +381,7 @@ struct Device::Impl
     Present                 pendingPresent = {};
     Rect                    layerValid = {};            // valid area of the front image of the current window
     std::atomic<uint32_t>   gammaBits{0x3f800000};      // float
+    std::atomic<uint32_t>   vblanksOverride{0};         // 0: caller's vblanks; 1: 60 Hz (smooth 25 fps movies)
 
     // Direct3D frames: recorded on the game thread, queued (at most one per slot) for the render thread.
     FrameRenderer           frames;
@@ -501,14 +502,8 @@ bool Device::Impl::initSurfaces()
         }
     }
 
-    // Front image: 565, read by the present pass.
-    layerMaster.assign(WindowStride * MaxWindowHeight, 0);
-    for (uint32_t i = 0; i < LayerBuffers; ++i)
-    {
-        layerData[i] = gpuAlloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, WindowStride * MaxWindowHeight * 2,
-                                SCE_GXM_TEXTURE_ALIGNMENT, SCE_GXM_MEMORY_ATTRIB_READ, &layerUid[i]);
-        memset(layerData[i], 0, WindowStride * MaxWindowHeight * 2);
-    }
+    // Front image (2D software/DDraw layer): allocated lazily on the first writeFront() call so D3D9 games
+    // like Carbon don't permanently tie up 3 MB of CDRAM (2 x 1024x768x2) and 1.5 MB of host heap.
     return true;
 }
 
@@ -755,12 +750,18 @@ int Device::Impl::updateLayer(uint32_t width, uint32_t height)
 {
     const int index = int(layerNext);
     layerNext = (layerNext + 1) % LayerBuffers;
+    if (!layerData[index])
+    {
+        layerData[index] = gpuAlloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, WindowStride * MaxWindowHeight * 2,
+                                    SCE_GXM_TEXTURE_ALIGNMENT, SCE_GXM_MEMORY_ATTRIB_READ, &layerUid[index]);
+        memset(layerData[index], 0, WindowStride * MaxWindowHeight * 2);
+    }
     if (layerUsed[index])
         sceGxmNotificationWait(&layerDone[index]);
     uint16_t* out = static_cast<uint16_t*>(layerData[index]);
     LwLockGuard guard(layerLock);
     Rect& stale = layerStale[index];
-    if (!stale.empty())
+    if (!stale.empty() && !layerMaster.empty())
     {
         const int x0 = stale.x0, x1 = stale.x1 < int(width) ? stale.x1 : int(width);
         const int y1 = stale.y1 < int(height) ? stale.y1 : int(height);
@@ -932,13 +933,18 @@ void Device::Impl::presentFrame(const render::Frame& frame, uint32_t frameIndex)
         sceGxmSetCullMode(context, SCE_GXM_CULL_NONE);
         sceGxmSetFrontDepthFunc(context, SCE_GXM_DEPTH_FUNC_ALWAYS);
         sceGxmSetFrontDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_DISABLED);
-        static const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-        sceGxmSetVertexProgram(context, clearV);
-        sceGxmSetFragmentProgram(context, clearF);
-        void* uniforms = nullptr;
-        sceGxmReserveFragmentDefaultUniformBuffer(context, &uniforms);
-        sceGxmSetUniformDataF(uniforms, clearColorParam, 0, 4, black);
-        drawQuad(Rect{ 0, 0, DisplayWidth, DisplayHeight }, 0, 0, 0, 0, nullptr, false);
+        const bool fullScreenBlit = drawn.offscreen && box.x0 == 0 && box.y0 == 0
+                                 && box.x1 == DisplayWidth && box.y1 == DisplayHeight;
+        if (!fullScreenBlit)
+        {
+            static const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+            sceGxmSetVertexProgram(context, clearV);
+            sceGxmSetFragmentProgram(context, clearF);
+            void* uniforms = nullptr;
+            sceGxmReserveFragmentDefaultUniformBuffer(context, &uniforms);
+            sceGxmSetUniformDataF(uniforms, clearColorParam, 0, 4, black);
+            drawQuad(Rect{ 0, 0, DisplayWidth, DisplayHeight }, 0, 0, 0, 0, nullptr, false);
+        }
         if (drawn.offscreen)
         {
             blitPrograms();
@@ -1088,6 +1094,8 @@ void Device::writeFront(const uint16_t* pixels, uint32_t stride, uint32_t width,
     bool newWindow = false;
     {
         LwLockGuard guard(impl.layerLock);
+        if (impl.layerMaster.empty())
+            impl.layerMaster.assign(WindowStride * MaxWindowHeight, 0);
         if (width != impl.layerWidth || height != impl.layerHeight)
         {
             // A new window: the old pixels are gone.
@@ -1144,12 +1152,19 @@ render::Frame* Device::beginFrame(uint32_t width, uint32_t height)
 void Device::submitFrame(render::Frame* frame, uint32_t vblanks)
 {
     Impl& impl = *m_impl;
-    impl.frames.submitted(frame, vblanks);
+    const uint32_t ov = impl.vblanksOverride.load(std::memory_order_relaxed);
+    impl.frames.submitted(frame, ov ? ov : vblanks);
     LockGuard guard(impl.jobLock);
     // beginFrame waited for the slot, so the queue has room.
     impl.frameJobs[(impl.frameJobFirst + impl.frameJobCount) % FrameRenderer::Slots] = frame;
     ++impl.frameJobCount;
     impl.jobReady.signal();
+}
+
+void Device::setVblanksOverride(uint32_t vblanks)
+{
+    if (m_impl)
+        m_impl->vblanksOverride.store(vblanks, std::memory_order_relaxed);
 }
 
 uint32_t Device::completedFrame()
@@ -1230,9 +1245,9 @@ render::DepthStorage* Device::createDepth(uint32_t width, uint32_t height)
     return m_impl->frames.createDepth(width, height);
 }
 
-render::BufferStorage* Device::createBuffer(uint32_t size)
+render::BufferStorage* Device::createBuffer(uint32_t size, bool allowEmergencyPhycont)
 {
-    return m_impl->frames.createBuffer(size);
+    return m_impl->frames.createBuffer(size, allowEmergencyPhycont);
 }
 
 void Device::release(render::TextureStorage* texture)
@@ -1248,6 +1263,27 @@ void Device::release(render::DepthStorage* depth)
 void Device::release(render::BufferStorage* buffer)
 {
     m_impl->frames.release(buffer);
+}
+
+void Device::drainPending()
+{
+    m_impl->frames.drainPending();
+}
+
+int Device::setTextureExternalYuv(render::TextureStorage* texture, const void* yuvData, uint32_t width,
+                                  uint32_t height, uint32_t formatMode)
+{
+    return m_impl->frames.setTextureExternalYuv(texture, yuvData, width, height, formatMode);
+}
+
+void Device::clearTextureExternal(render::TextureStorage* texture)
+{
+    m_impl->frames.clearTextureExternal(texture);
+}
+
+void Device::waitIdle()
+{
+    m_impl->frames.waitIdle();
 }
 
 }}

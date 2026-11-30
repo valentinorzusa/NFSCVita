@@ -320,28 +320,61 @@ def instruction_lines(routine, ins):
                 '    const reg32 low = reg32(product);', '    flags.materialize(cpu);',
                 '    cpu.flags.cf = cpu.flags.of = (product != int64_t(x86::sreg32(low)));', '    %s = low;' % r, '}']
     if ins.op in ('jl', 'jg'):
-        condition = ('cpu.flags.sf != cpu.flags.of' if ins.op == 'jl'
-                     else 'cpu.flags.sf == cpu.flags.of && !cpu.flags.zf')
-        return ['flags.materialize(cpu);', 'if (%s)' % condition, '{'] + \
+        pred = 'flags.isLess(cpu)' if ins.op == 'jl' else 'flags.isGreater(cpu)'
+        return ['if (%s)' % pred, '{'] + \
             ['    ' + line for line in jump_lines(routine, ins.target)] + ['}']
     if ins.op == 'call':
         kind, value = ins.target
         target = '0x%xu' % value if kind == 'library' else 'begin + 0x%xu' % value
         routine.resumes.append(ins.offset + ins.length)
         k = len(routine.resumes) - 1
+        if kind == 'library' and value in (0x898423, 0x89869f, 0x89832d, 0x898675, 0x898487,
+                                           0x898090, 0x898440, 0x89849f, 0x8986b5):
+            return ['if constexpr (Memory::InlineCalls)', '{',
+                    '    eax = bank_%x(rc::ld32(esp));' % value,
+                    '}', 'else', '{',
+                    '    esp -= 4;', '    %s;' % STATE, '    cpu.ip = %s;' % target, '    return %d;' % k,
+                    '}', 'R_%d:' % k]
+        if kind == 'library' and value == 0x89819f:
+            LIBRARY_TARGETS.add(value)
+            return ['if constexpr (Memory::InlineCalls)', '{',
+                    '    const reg32 p_ = rc::ld32(esp);',
+                    '    if (__builtin_expect(rc::ld32(p_ + 0xcu) == rc::ld32(p_ + 4u), 1))',
+                    '        eax = rc::ld32(p_ + 8u);',
+                    '    else',
+                    '    {',
+                    '        esp -= 4;',
+                    '        cpu.eax = eax, cpu.ecx = ecx, cpu.edx = edx, cpu.ebx = ebx;',
+                    '        cpu.esp = esp, cpu.ebp = ebp, cpu.esi = esi, cpu.edi = edi;',
+                    '        flags.kind = LazyFlags::None;',
+                    '        NFSC_BANK_CALL %s::sub_%06x(g_bankApp, cpu);' % (MODULE, value),
+                    '        if (__builtin_expect(cpu.terminate, 0))',
+                    '            return Returned;',
+                    '        eax = cpu.eax, ecx = cpu.ecx, edx = cpu.edx, ebx = cpu.ebx;',
+                    '        esp = cpu.esp, ebp = cpu.ebp, esi = cpu.esi, edi = cpu.edi;',
+                    '    }',
+                    '}', 'else', '{',
+                    '    esp -= 4;', '    %s;' % STATE, '    cpu.ip = %s;' % target, '    return %d;' % k,
+                    '}', 'R_%d:' % k]
         if kind == 'library':
             # Direct runs call the translated library function in place (run 398: the round trip through runNative
             # and dynamic_call was 18 % of the audio thread's time under the SND lock); recorded runs return to the
             # caller at each call as before. The call is never inlined: run 417's skid routine had its ~576 calls
             # inlined into 300 KB of code (an I-cache refill per run, 35 % of the SND lock time).
             LIBRARY_TARGETS.add(value)
-            return ['esp -= 4;', '%s;' % STATE, 'cpu.ip = %s;' % target,
-                    'if constexpr (Memory::InlineCalls)', '{',
+            return ['if constexpr (Memory::InlineCalls)', '{',
+                    '    esp -= 4;',
+                    '    cpu.eax = eax, cpu.ecx = ecx, cpu.edx = edx, cpu.ebx = ebx;',
+                    '    cpu.esp = esp, cpu.ebp = ebp, cpu.esi = esi, cpu.edi = edi;',
+                    '    flags.kind = LazyFlags::None;',
                     '    NFSC_BANK_CALL %s::sub_%06x(g_bankApp, cpu);' % (MODULE, value),
-                    '    if (cpu.terminate)', '        return Returned;',
+                    '    if (__builtin_expect(cpu.terminate, 0))',
+                    '        return Returned;',
                     '    eax = cpu.eax, ecx = cpu.ecx, edx = cpu.edx, ebx = cpu.ebx;',
                     '    esp = cpu.esp, ebp = cpu.ebp, esi = cpu.esi, edi = cpu.edi;',
-                    '}', 'else', '    return %d;' % k, 'R_%d:' % k]
+                    '}', 'else', '{',
+                    '    esp -= 4;', '    %s;' % STATE, '    cpu.ip = %s;' % target, '    return %d;' % k,
+                    '}', 'R_%d:' % k]
         return ['esp -= 4;', '%s;' % STATE, 'cpu.ip = %s;' % target, 'return %d;' % k, 'R_%d:' % k]
     if ins.op == 'ret':
         return ['esp += 4;', '%s;' % STATE, 'return Returned;']

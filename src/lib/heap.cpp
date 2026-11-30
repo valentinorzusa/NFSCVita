@@ -50,9 +50,11 @@ struct State
         }
         freeLists.resize(classSizes.size());
         MemMap::addReport(&report);
+        addHostReport(&hostReport);
     }
 
     static void report();
+    static void hostReport(std::string& line);
 
     int classOf(x86::reg32 size) const
     {
@@ -95,25 +97,23 @@ struct State
 State& state()
 {
     static State s_state;
-    static bool s_reported = [] {
-        addHostReport([](std::string& line) {
-            State& s = state();
-            pf::LwLockGuard guard(s.mutex);
-            size_t freeEntries = 0;
-            for (const auto& list : s.freeLists)
-                freeEntries += list.capacity();
-            char text[96];
-            snprintf(text, sizeof(text), " heap_blocks %u heap_free_entries %u", unsigned(s.blocks.size()),
-                     unsigned(freeEntries));
-            line += text;
-        });
-        return true;
-    }();
-    (void)s_reported;
     return s_state;
 }
 
 // Called from the guest memory exhaustion report, possibly by the thread that holds the mutex.
+void State::hostReport(std::string& line)
+{
+    State& s = state();
+    pf::LwLockGuard guard(s.mutex);
+    size_t freeEntries = 0;
+    for (const auto& list : s.freeLists)
+        freeEntries += list.capacity();
+    char text[96];
+    snprintf(text, sizeof(text), " heap_blocks %u heap_free_entries %u", unsigned(s.blocks.size()),
+             unsigned(freeEntries));
+    line += text;
+}
+
 void State::report()
 {
     State& s = state();

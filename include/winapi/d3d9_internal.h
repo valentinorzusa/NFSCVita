@@ -584,7 +584,8 @@ private:
 class Buffer : public Object
 {
 public:
-    Buffer(Device* device, Kind kind, UINT size, DWORD usage, DWORD pool, DWORD format);
+    Buffer(Device* device, Kind kind, UINT size, DWORD usage, DWORD pool, DWORD format,
+           bool allowEmergencyPhycont = false);
     ~Buffer() override;
 
     render::BufferStorage* storage() const  { return m_storage; }
@@ -597,6 +598,8 @@ public:
     // D3DUSAGE_DYNAMIC) that is not locked and was last unlocked 2 s or more ago; the next Lock copies it back
     // from the GPU copy. Any thread. True when something was freed.
     static bool evictShadows();
+    // GPU memory reclaim: releases idle recycled GPU copies held in dynamic buffers' m_ring[]. Game thread.
+    static bool releaseIdleRings();
     // Game thread: called at each last Unlock with the buffer's guest COM pointer and the locked range of its
     // memory, before the bytes go to the GPU copy; null stops it.
     typedef void (*UnlockObserver)(x86::reg32 buffer, x86::reg32 data, UINT size);
@@ -623,6 +626,7 @@ private:
     DWORD                   m_usage, m_pool, m_format;
     MemMap*                 m_shadow;
     render::BufferStorage*  m_storage;
+    render::BufferStorage*  m_ring[3] = {};     // recycled GPU copies for dynamic DISCARD unlocks
     UINT                    m_lockOffset = 0, m_lockSize = 0;
     DWORD                   m_lockFlags = 0;
     int                     m_locks = 0;
@@ -859,7 +863,8 @@ enum : uint8_t
     EffectKindCarbonParticle = 0x44,// particles and flares (cparticle_v / cparticle_f): diffuse map stage 0
     EffectKindCarbonSky = 0x45,     // sky technique 0 (csky_v / csky_f): clouds stage 0, moon stage 1
     EffectKindCarbonBone = 0x46,    // skinned meshes, IDI_WORLDBONE_FX (UG1VITA's worldbone_v / world_f): stage 0
-    EffectKindCarbonUcap = 0x47     // UCAP faces, IDI_UCAP_FX (cucap_v / world_f): stage 0
+    EffectKindCarbonUcap = 0x47,    // UCAP faces, IDI_UCAP_FX (cucap_v / world_f): stage 0
+    EffectKindCarbonCarReflect = 0x48 // car environment reflection overlay (car_v / car_f): env cube on slot 1
 };
 enum CarbonSlot : uint8_t
 {
@@ -900,7 +905,27 @@ public:
     virtual void dump(const void* vertices, uint8_t layout) const { (void)vertices; (void)layout; }
     // The effect's resource name (IDI_..._FX), for debug settings.
     virtual const char* effectName() const { return ""; }
+    virtual bool isCarbonScreen() const { return false; }
+    virtual bool cullCarDraw(uint32_t primitives) const { (void)primitives; return false; }
+    virtual uint32_t carReflectMinPrims(uint32_t baseMinPrims) const { return baseMinPrims; }
 };
+
+// Fast native setters for Carbon FxEffect (used by native SetTransforms 0x0071e660 and mesh flush 0x00727230 to skip
+// COM/dynamic_call overhead).
+class FxEffect;
+FxEffect* fxLookup(x86::reg32 guest);
+void fxSetMatrixDirect(FxEffect* fx, x86::reg32 handle, const float m[16]);
+void fxSetVectorDirect(FxEffect* fx, x86::reg32 handle, const float v[4]);
+void fxSetVectorArrayDirect(FxEffect* fx, x86::reg32 handle, const float* v, uint32_t count);
+void fxSetTextureDirect(FxEffect* fx, x86::reg32 handle, x86::reg32 texGuest);
+void fxCommitChangesDirect(FxEffect* fx, const x86::CPU& cpu);
+void fxEndPassDirect(FxEffect* fx);
+void fxEndDirect(FxEffect* fx);
+
+// Game thread (feLogPresent) -> renderer: whether Carbon is in the 3D front-end (game flow 3) or any 2D menu/map.
+void setMenuState(bool frontend, bool menu);
+bool inFrontend();
+bool inMenu();
 
 // Game thread: value blocks changed while no frame recorded, sent whole.
 void syncEffectValues(Stream& stream);
@@ -914,9 +939,12 @@ void effectBinding(const EffectDraw& effect, const float* own, const float* shar
                    EffectBinding& binding);
 void effectVertexConstants(const EffectDraw& effect, const float* own, const float* shared, float* out);
 void effectFragmentConstants(const EffectDraw& effect, const float* own, const float* shared, float* out);
-// Car passes: the smallest diffuse alpha car_v outputs (DiffuseMin.w and DiffuseRange.w); false for other kinds or
-// when it has no lower bound.
+// Car passes: the smallest diffuse alpha car_v / ccar_v outputs (DiffuseMin.w and DiffuseRange.w); false for other
+// kinds or when it has no lower bound.
 bool effectCarDiffuseAlpha(const EffectDraw& effect, const float* own, const float* shared, float* lowest);
+// Carbon world passes: cworld_v/cworldhl_v alpha override flag (z) and constant alpha (w) from uPowerBrightness.
+bool effectCarbonWorldAlpha(const float* own, float* overrideFlag, float* overrideAlpha);
+bool effectCarReflectEmpty(const float* own);
 // The sampler stage a pass reads with its sampler slot (ps_1_1: tN reads stage N), or -1 for an unused slot.
 int effectSamplerStage(const EffectDraw& effect, uint32_t slot);
 
@@ -997,7 +1025,9 @@ public:
     Device(WinApplication* app, Direct3D* d3d, const D3DPRESENT_PARAMETERS& params, HWND window, DWORD flags);
     ~Device() override;
 
-    void setEffectPass(const EffectPass* pass)  { m_effectPass = pass; }
+    void setEffectPass(const EffectPass* pass)  { m_effectPass = pass; m_skipDraws = false; m_skipOffscreenDraws = false; }
+    void setSkipDraws(bool skip)                { m_skipDraws = skip; }
+    void setSkipOffscreenDraws(bool skip)       { m_skipOffscreenDraws = skip; }
     const EffectPass* effectPass() const        { return m_effectPass; }
     // Stages 0..3, 8 bits each (DeviceTexture, DeviceAddressU ...): the device texture and sampler states written
     // after the last effect Pass or effect SetTexture of that stage. These win over the pass's own for effect draws.
@@ -1148,6 +1178,8 @@ private:
     HRESULT draw(WinApplication* app, x86::CPU& cpu, DWORD type, UINT primitives, const void* vertices,
                  const uint16_t* indices, uint32_t vertexCount, uint8_t layout, uint32_t texComponents,
                  bool positionT, render::BufferStorage* vertexStorage, render::BufferStorage* indexStorage);
+    bool emitBloomPrePass(render::Frame& frame, const render::TextureStorage* sceneTex);
+    void emitBloomOverlay(render::Frame& frame, render::Scene& scene, uint16_t viewport);
     VertexDeclaration* fvfDeclaration(DWORD fvf);
 
     WinApplication*         m_app;
@@ -1158,7 +1190,12 @@ private:
     State                   m_state;
     Surface*                m_backBuffer = nullptr;
     Surface*                m_autoDepth = nullptr;
+    render::TextureStorage* m_bloomBright = nullptr;
+    render::TextureStorage* m_bloomBlur = nullptr;
+    uint32_t                m_lastBloomFrame = 0;
     const EffectPass*       m_effectPass = nullptr;
+    bool                    m_skipDraws = false;
+    bool                    m_skipOffscreenDraws = false;
     uint32_t                m_deviceSamplers = 0;
     std::vector<VertexDeclaration*> m_fvfDeclarations;
     DWORD                   m_lights[8][26] = {};
@@ -1172,6 +1209,8 @@ private:
     bool                    m_frameFull = false;
     Stream*                 m_stream = nullptr;
     bool                    m_stateDirty = true;    // changed while no frame recorded: sent whole before a draw
+    bool                    m_viewportValid = false;
+    uint16_t                m_cachedViewport = 0;
 };
 
 }}

@@ -97,6 +97,9 @@ static const float s_stickLinear     = 0.6f;
 // Centre of the rear panel (1920x890 starting at y 108): quadrants as NFSUG2_VITA's.
 static const int s_panelCentreX = 960;
 static const int s_panelCentreY = 108 + 890 / 2;
+// Centre of the front panel (1920x1088): 4 equal corner quadrants for L2/R2/L3/R3 when front_touch_triggers=on.
+static const int s_frontCentreX = 960;
+static const int s_frontCentreY = 544;
 
 // ---- Keys ----
 
@@ -229,19 +232,24 @@ static const PadButton s_padButtons[] =
 
 static bool s_touchReady = false;
 static bool s_rearTouch = true;
+static bool s_frontTouchTriggers = false;
 // The rear panel's active area for the pointer, as sceTouchGetPanelInfo reported it (run 342; the call itself is left
 // out: with it the rear panel stopped reporting touches). The assumed 108..997 left the bottom border out of reach.
 static float s_rearMinX = 0.0f, s_rearMaxX = 1919.0f, s_rearMinY = 108.0f, s_rearMaxY = 889.0f;
 
-// Setting rear_touch (on by default) turns the rear touch inputs off.
+// Settings rear_touch (default on) and front_touch_triggers (default off): front_touch_triggers maps the front
+// touchscreen's 4 quadrants (1920x1088) to L2/R2/L3/R3 without emitting mouse pointer events.
 static void initTouch()
 {
     s_touchReady = true;
     s_rearTouch = pf::Config::getBool("rear_touch", true);
+    s_frontTouchTriggers = pf::Config::getBool("front_touch_triggers", false);
     if (s_rearTouch)
-    {
         sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);
-    }
+    if (s_frontTouchTriggers)
+        sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
+    pf::logInfo("controls: rear_touch=%s, front_touch_triggers=%s", s_rearTouch ? "on" : "off",
+                s_frontTouchTriggers ? "on" : "off");
 }
 
 static float stickValue(unsigned char raw)
@@ -273,20 +281,32 @@ PadSample readPad()
     sample.sticks[2] = stickValue(pad.rx);
     sample.sticks[3] = stickValue(pad.ry);
 
-    SceTouchData touch;
-    memset(&touch, 0, sizeof(touch));
-    const int peeked = s_rearTouch ? sceTouchPeek(SCE_TOUCH_PORT_BACK, &touch, 1) : -1;
-    if (s_rearTouch && peeked >= 0)
+    static const Input Quadrants[2][2] = { { RearL2, RearR2 }, { RearL3, RearR3 } };
+    if (s_rearTouch)
     {
-        static const Input Quadrants[2][2] = { { RearL2, RearR2 }, { RearL3, RearR3 } };
-        for (SceUInt32 i = 0; i < touch.reportNum && i < SCE_TOUCH_MAX_REPORT; ++i)
-            sample.inputs |= bit(Quadrants[touch.report[i].y >= s_panelCentreY][touch.report[i].x >= s_panelCentreX]);
-        if (touch.reportNum > 0)
+        SceTouchData touch;
+        memset(&touch, 0, sizeof(touch));
+        if (sceTouchPeek(SCE_TOUCH_PORT_BACK, &touch, 1) >= 0)
         {
-            // The pointer maps the panel's active area onto the screen.
-            sample.rearTouch = true;
-            sample.rearX = std::min(std::max((float(touch.report[0].x) - s_rearMinX) / (s_rearMaxX - s_rearMinX), 0.0f), 1.0f);
-            sample.rearY = std::min(std::max((float(touch.report[0].y) - s_rearMinY) / (s_rearMaxY - s_rearMinY), 0.0f), 1.0f);
+            for (SceUInt32 i = 0; i < touch.reportNum && i < SCE_TOUCH_MAX_REPORT; ++i)
+                sample.inputs |= bit(Quadrants[touch.report[i].y >= s_panelCentreY][touch.report[i].x >= s_panelCentreX]);
+            if (touch.reportNum > 0)
+            {
+                // The pointer maps the panel's active area onto the screen.
+                sample.rearTouch = true;
+                sample.rearX = std::min(std::max((float(touch.report[0].x) - s_rearMinX) / (s_rearMaxX - s_rearMinX), 0.0f), 1.0f);
+                sample.rearY = std::min(std::max((float(touch.report[0].y) - s_rearMinY) / (s_rearMaxY - s_rearMinY), 0.0f), 1.0f);
+            }
+        }
+    }
+    if (s_frontTouchTriggers)
+    {
+        SceTouchData frontTouch;
+        memset(&frontTouch, 0, sizeof(frontTouch));
+        if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &frontTouch, 1) >= 0)
+        {
+            for (SceUInt32 i = 0; i < frontTouch.reportNum && i < SCE_TOUCH_MAX_REPORT; ++i)
+                sample.inputs |= bit(Quadrants[frontTouch.report[i].y >= s_frontCentreY][frontTouch.report[i].x >= s_frontCentreX]);
         }
     }
     applyScript(sample);

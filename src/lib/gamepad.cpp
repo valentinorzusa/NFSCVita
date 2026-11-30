@@ -362,7 +362,7 @@ void pump()
     {
         openIme(s_field.active);
     }
-    else if (!busy && s_field.active && (pressed & controls::bit(controls::Circle)))
+    else if (!busy && s_field.active && (pressed & (controls::bit(controls::Circle) | controls::bit(controls::Triangle))))
     {
         queueCancel();
     }
@@ -371,7 +371,8 @@ void pump()
         openIme(true);
     }
     if (s_field.active)
-        state.buttons &= ~(controls::buttonMask(controls::Circle) | controls::buttonMask(controls::Cross));
+        state.buttons &= ~(controls::buttonMask(controls::Circle) | controls::buttonMask(controls::Triangle)
+                           | controls::buttonMask(controls::Cross));
     else
         state.keys = 0;     // the d-pad's Left / Right keys are for a text field's cursor: Carbon steers with them
     if (busy)

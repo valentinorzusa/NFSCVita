@@ -9,11 +9,18 @@
 
 option(NFSU_LTO "ThinLTO (clang)" ON)
 set(NFSU_PGO_LIST "" CACHE FILEPATH "Functions and sources to instrument (-fprofile-list); empty: everything")
+set(NFSU_SYMBOL_ORDER "" CACHE FILEPATH "Optional ld.lld --symbol-ordering-file for hot I-cache code layout")
 
 include(cmake/vita-lld.cmake)
 nfsu_lld_script(NFSU_LLD_SCRIPT)
 
 set(NFSU_CLANG_LINK_FLAGS "-Wl,-T,${NFSU_LLD_SCRIPT}")
+if(NFSU_SYMBOL_ORDER)
+  if(NOT EXISTS "${NFSU_SYMBOL_ORDER}")
+    message(FATAL_ERROR "NFSU_SYMBOL_ORDER: ${NFSU_SYMBOL_ORDER} not found")
+  endif()
+  list(APPEND NFSU_CLANG_LINK_FLAGS "-Wl,--symbol-ordering-file=${NFSU_SYMBOL_ORDER}" -Wl,--no-warn-symbol-ordering)
+endif()
 
 # Generated code: warnings off.
 set(NFSU_CLANG_GAME_FLAGS -Wno-unused-but-set-variable -Wno-unused-function -Wno-parentheses-equality -Wno-self-assign)

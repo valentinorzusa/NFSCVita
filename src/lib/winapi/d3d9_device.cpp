@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -222,6 +223,8 @@ Device::~Device()
         bindSlot(texture, static_cast<Object*>(nullptr));
     for (VertexDeclaration* d : m_fvfDeclarations)
         delete d;
+    gpu().release(m_bloomBright);
+    gpu().release(m_bloomBlur);
     delete m_backBuffer;
     delete m_autoDepth;
     m_d3d->release();
@@ -312,6 +315,7 @@ void Device::defaults()
     m_state.viewport = D3DVIEWPORT9{ 0, 0, m_params.BackBufferWidth, m_params.BackBufferHeight, 0.0f, 1.0f };
     m_sceneOpen = false;
     m_stateDirty = true;
+    m_viewportValid = false;
 }
 
 // ---- Recording -----------------------------------------------------------------------------------------------------
@@ -372,6 +376,7 @@ void Device::submit()
     gpu().submitFrame(m_frame, m_vblanks);
     m_frame = nullptr;
     m_stream = nullptr;
+    m_viewportValid = false;
     if (!bridge::onQueueThread())
         Texture::trimKept();
 }
@@ -459,7 +464,199 @@ bool Device::viewportIndex(render::Frame& f, const render::Viewport& viewport, u
     }
     f.viewports[f.viewportCount] = viewport;
     *index = uint16_t(f.viewportCount++);
+    m_viewportValid = false;
     return true;
+}
+
+namespace
+{
+
+uint8_t filterQuadLayout()
+{
+    static uint8_t s_id = 0xffu;
+    if (__builtin_expect(s_id == 0xffu, 0))
+    {
+        render::VertexLayout layout;
+        memset(&layout, 0, sizeof(layout));
+        layout.stride = 44;
+        layout.count = 5;
+        layout.elements[0] = render::VertexElement{ render::UsagePosition, render::TypeFloat3, 0 };
+        layout.elements[1] = render::VertexElement{ render::UsageTex0, render::TypeFloat2, 12 };
+        layout.elements[2] = render::VertexElement{ render::UsageTex1, render::TypeFloat2, 20 };
+        layout.elements[3] = render::VertexElement{ render::UsageTex2, render::TypeFloat2, 28 };
+        layout.elements[4] = render::VertexElement{ render::UsageTex3, render::TypeFloat2, 36 };
+        s_id = render::registerLayout(layout);
+    }
+    return s_id;
+}
+
+void writeFilterQuad(float* v, const float offsets[4][2])
+{
+    static const float corners[4][5] = {
+        { -1.0f,  1.0f, 0.0f, 0.0f, 0.0f },
+        {  1.0f,  1.0f, 0.0f, 1.0f, 0.0f },
+        {  1.0f, -1.0f, 0.0f, 1.0f, 1.0f },
+        { -1.0f, -1.0f, 0.0f, 0.0f, 1.0f },
+    };
+    for (int i = 0; i < 4; ++i)
+    {
+        float* dst = v + i * 11;
+        dst[0] = corners[i][0];
+        dst[1] = corners[i][1];
+        dst[2] = corners[i][2];
+        for (int t = 0; t < 4; ++t)
+        {
+            dst[3 + t * 2] = corners[i][3] + offsets[t][0];
+            dst[4 + t * 2] = corners[i][4] + offsets[t][1];
+        }
+    }
+}
+
+}
+
+bool Device::emitBloomPrePass(render::Frame& f, const render::TextureStorage* sceneTex)
+{
+    static pf::LazyBool s_bloom_setting;
+    const bool s_bloom = s_bloom_setting.get("carbon_bloom", true);
+    if (!s_bloom || !sceneTex)
+        return false;
+    if (!m_bloomBright)
+    {
+        render::TextureDesc desc = { texture::FormatARGB8888, 1, false, true, 64, 64, false };
+        m_bloomBright = gpu().createTexture(desc);
+    }
+    if (!m_bloomBlur)
+    {
+        render::TextureDesc desc = { texture::FormatARGB8888, 1, false, true, 64, 64, false };
+        m_bloomBlur = gpu().createTexture(desc);
+    }
+    if (!m_bloomBright || !m_bloomBlur || f.sceneCount + 2 > f.sceneCapacity || f.drawCount + 4 > f.drawCapacity)
+        return false;
+
+    uint16_t vpBloom = 0;
+    if (!viewportIndex(f, render::Viewport{ 0, 0, 64.0f, 64.0f, 0.0f, 1.0f }, &vpBloom))
+        return false;
+
+    float* vBright = static_cast<float*>(render::allocateVertices(f, 4 * 44));
+    float* vBlur = static_cast<float*>(render::allocateVertices(f, 4 * 44));
+    uint32_t fcBoxOff = 0;
+    const uint32_t fcWords = sizeof(render::FilterFragmentConstants) / 4;
+    auto* fcBox = reinterpret_cast<render::FilterFragmentConstants*>(render::allocateConstants(f, fcWords, &fcBoxOff));
+    if (!vBright || !vBlur || !fcBox)
+        return false;
+
+    const float dx = 2.0f / float(sceneTex->desc.width), dy = 2.0f / float(sceneTex->desc.height);
+    const float boxOff[4][2] = { { -dx, -dy }, { dx, -dy }, { -dx, dy }, { dx, dy } };
+    const float b1 = 1.65f / 64.0f;
+    const float blurOff[4][2] = { { -b1, -b1 }, { b1, -b1 }, { -b1, b1 }, { b1, b1 } };
+    writeFilterQuad(vBright, boxOff);
+    writeFilterQuad(vBlur, blurOff);
+
+    memset(fcBox, 0, sizeof(*fcBox));
+    for (int i = 0; i < 16; ++i)
+        fcBox->weights[i] = 0.25f;
+
+    const uint8_t layoutId = filterQuadLayout();
+    const render::Sampler linClamp = { render::AddressClamp, render::AddressClamp, 3, render::MipNone };
+    auto fillFilter4 = [&](render::DrawCall& d, const render::TextureStorage* tex, const float* verts,
+                           uint32_t fcOffset, uint16_t vp, bool blend, uint8_t srcB, uint8_t dstB)
+    {
+        memset(&d, 0, sizeof(d));
+        d.state.layout = layoutId;
+        d.state.vertexProgram = render::VpFilter;
+        d.state.fragmentProgram = render::FpFilter4;
+        d.state.primitive = render::PrimitiveFan;
+        d.state.colorMask = 0xf;
+        d.state.cullMode = 1;
+        d.state.blendEnable = blend ? 1 : 0;
+        d.state.srcBlend = srcB;
+        d.state.dstBlend = dstB;
+        for (int s = 0; s < 4; ++s)
+        {
+            d.state.textures[s] = tex;
+            d.state.samplers[s] = linClamp;
+        }
+        d.vertexConstants = render::NoConstants;
+        d.fragmentConstants = fcOffset;
+        d.vertices = verts;
+        d.count = 4;
+        d.vertexCount = 4;
+        d.viewport = vp;
+    };
+
+    // Scene 1 (64x64): single-draw wide box downsample + in-shader avg^2 bright-pass (filter4_sq_f).
+    render::Scene& sBright = f.scenes[f.sceneCount++];
+    memset(&sBright, 0, sizeof(sBright));
+    sBright.target.color = m_bloomBright;
+    sBright.width = 64;
+    sBright.height = 64;
+    sBright.firstDraw = f.drawCount;
+    fillFilter4(f.draws[f.drawCount], sceneTex, vBright, fcBoxOff, vpBloom, false, 2, 1);
+    f.draws[f.drawCount++].state.fragmentProgram = render::FpFilter4Sq;
+    sBright.drawCount = 1;
+
+    // Scene 2 (64x64): single 4-bilinear-tap (= 16-texel) halo blur.
+    render::Scene& sBlur = f.scenes[f.sceneCount++];
+    memset(&sBlur, 0, sizeof(sBlur));
+    sBlur.target.color = m_bloomBlur;
+    sBlur.width = 64;
+    sBlur.height = 64;
+    sBlur.firstDraw = f.drawCount;
+    fillFilter4(f.draws[f.drawCount++], m_bloomBright, vBlur, fcBoxOff, vpBloom, false, 2, 1);
+    sBlur.drawCount = 1;
+
+    const_cast<render::TextureStorage*>(sceneTex)->lastUse = f.index;
+    if (sceneTex->uploads.load(std::memory_order_relaxed))
+        f.uploads = true;
+    m_bloomBright->lastUse = f.index;
+    m_bloomBlur->lastUse = f.index;
+    m_lastBloomFrame = f.index;
+    m_sceneOpen = false;
+    D3D_LOG_ONCE("d3d9: Carbon GPU bloom active (64x64 bright-pass -> 64x64 blur, setting carbon_bloom)");
+    return true;
+}
+
+void Device::emitBloomOverlay(render::Frame& f, render::Scene& s, uint16_t viewport)
+{
+    static pf::LazyFloat s_bloomScale_setting;
+    const float s_bloomScale = s_bloomScale_setting.get("bloom_scale", 0.85f, 0.0f, 4.0f);
+    if (!m_bloomBlur || s_bloomScale <= 0.0f || f.drawCount >= f.drawCapacity)
+        return;
+    float* v = static_cast<float*>(render::allocateVertices(f, 4 * 44));
+    uint32_t fcOff = 0;
+    auto* fc = reinterpret_cast<render::FilterFragmentConstants*>(
+        render::allocateConstants(f, sizeof(render::FilterFragmentConstants) / 4, &fcOff));
+    if (!v || !fc)
+        return;
+    static const float zeroOff[4][2] = {};
+    writeFilterQuad(v, zeroOff);
+    memset(fc, 0, sizeof(*fc));
+    fc->weights[0] = s_bloomScale;
+    fc->weights[1] = s_bloomScale;
+    fc->weights[2] = s_bloomScale;
+    fc->weights[3] = 0.0f;
+
+    render::DrawCall& d = f.draws[f.drawCount++];
+    memset(&d, 0, sizeof(d));
+    d.state.layout = filterQuadLayout();
+    d.state.vertexProgram = render::VpFilter;
+    d.state.fragmentProgram = render::FpFilter1;
+    d.state.primitive = render::PrimitiveFan;
+    d.state.colorMask = 0x7;    // RGB only
+    d.state.cullMode = 1;
+    d.state.blendEnable = 1;
+    d.state.srcBlend = 2;       // ONE
+    d.state.dstBlend = 4;       // INVSRCCOLOR (screen-blend: glows richly without clipping white)
+    d.state.textures[0] = m_bloomBlur;
+    d.state.samplers[0] = render::Sampler{ render::AddressClamp, render::AddressClamp, 3, render::MipNone };
+    d.vertexConstants = render::NoConstants;
+    d.fragmentConstants = fcOff;
+    d.vertices = v;
+    d.count = 4;
+    d.vertexCount = 4;
+    d.viewport = viewport;
+    m_bloomBlur->lastUse = f.index;
+    s.drawCount = f.drawCount - s.firstDraw;
 }
 
 // Records the geometry, the textures (marked read by this frame) and the active effect pass; the render thread
@@ -475,9 +672,24 @@ HRESULT Device::draw(WinApplication* app, x86::CPU& cpu, DWORD type, UINT primit
             D3D_LOG_ONCE("d3d9: primitive type %u not drawn", type);
         return type >= 1 && type <= 6 ? D3D_OK : D3DERR_INVALIDCALL;
     }
+    if (__builtin_expect(m_skipDraws, 0))
+        return D3D_OK;
+    if (__builtin_expect(m_effectPass && m_effectPass->cullCarDraw(primitives), 0))
+        return D3D_OK;
+    if (__builtin_expect(m_skipOffscreenDraws, 0) && m_state.target && m_state.target->role() == Surface::RoleLevel)
+        return D3D_OK;
     render::Frame* f = frame(app, cpu);
     if (m_frameFull)
         return D3D_OK;
+    bool addBloom = false;
+    if (m_effectPass && m_effectPass->isCarbonScreen() && m_lastBloomFrame != f->index
+        && (!m_state.target || m_state.target->role() == Surface::RoleBackBuffer)
+        && !m_state.renderStates[D3DRS_ALPHABLENDENABLE])
+    {
+        const render::TextureStorage* sceneTex = storageOf(m_state.textures[0]);
+        if (sceneTex && sceneTex->desc.target && sceneTex->desc.width >= 512)
+            addBloom = emitBloomPrePass(*f, sceneTex);
+    }
     render::Scene* s = scene();
     if (!s)
         return D3D_OK;
@@ -490,10 +702,15 @@ HRESULT Device::draw(WinApplication* app, x86::CPU& cpu, DWORD type, UINT primit
         return D3D_OK;
     }
     const D3DVIEWPORT9& vp = m_state.viewport;
-    uint16_t viewport;
-    if (!viewportIndex(*f, render::Viewport{ float(vp.X), float(vp.Y), float(vp.Width), float(vp.Height), vp.MinZ,
-                                             vp.MaxZ }, &viewport))
-        return D3D_OK;
+    uint16_t viewport = m_cachedViewport;
+    if (__builtin_expect(!m_viewportValid, 0))
+    {
+        if (!viewportIndex(*f, render::Viewport{ float(vp.X), float(vp.Y), float(vp.Width), float(vp.Height), vp.MinZ,
+                                                 vp.MaxZ }, &viewport))
+            return D3D_OK;
+        m_cachedViewport = viewport;
+        m_viewportValid = true;
+    }
     if (m_stateDirty)
     {
         recordWords(CmdFixedState, static_cast<const FixedState*>(&m_state), sizeof(FixedState) / 4);
@@ -569,6 +786,26 @@ HRESULT Device::draw(WinApplication* app, x86::CPU& cpu, DWORD type, UINT primit
         r.textures[1] = r.textures[2] = r.textures[3] = nullptr;
         r.deviceSamplers = 0;
     }
+    static pf::LazyBool s_carReflections_setting;
+    const bool s_carReflections = s_carReflections_setting.get("car_reflections", true);
+    static pf::LazyInt s_carReflectMinPrims_setting;
+    const uint32_t s_carReflectMinPrims = uint32_t(std::max(1, s_carReflectMinPrims_setting.get("car_reflect_min_prims", 12)));
+    const uint32_t minReflectPrims = m_effectPass ? m_effectPass->carReflectMinPrims(s_carReflectMinPrims) : s_carReflectMinPrims;
+    if (s_carReflections && primitives >= minReflectPrims && r.effect.kind == EffectKindCarbonCar
+        && r.effect.pad[0] < MaxSamplerStages
+        && (!s->target.color || !s->target.color->desc.cube)
+        && !(m_state.renderStates[D3DRS_ALPHABLENDENABLE] && m_state.renderStates[D3DRS_DESTBLEND] == 2))
+    {
+        const render::TextureStorage* envStorage = storageOf(m_state.textures[r.effect.pad[0]]);
+        if (envStorage && envStorage->desc.cube && envStorage != s->target.color)
+        {
+            // Single-pass fused car reflection (ccar_reflect_v/f): avoids a duplicate draw call, UG1 car_v harmonics,
+            // and additive overdraw. pad[1]=1 masks reflection by tex0.a on alpha-blended glass/windows.
+            r.effect.kind = EffectKindCarbonCarReflect;
+            r.effect.pad[1] = m_state.renderStates[D3DRS_ALPHABLENDENABLE] ? 1 : 0;
+            r.textures[1] = envStorage;
+        }
+    }
     for (const render::TextureStorage* t : r.textures)
     {
         if (!t)
@@ -582,6 +819,8 @@ HRESULT Device::draw(WinApplication* app, x86::CPU& cpu, DWORD type, UINT primit
     if (indexStorage)
         indexStorage->lastUse = f->index;
     ++f->drawCount;
+    if (addBloom)
+        emitBloomOverlay(*f, *s, viewport);
     s->drawCount = f->drawCount - s->firstDraw;
     return D3D_OK;
 }
@@ -874,7 +1113,43 @@ HRESULT Device::CreateTexture(WinApplication* app, x86::CPU& cpu, UINT width, UI
     Texture* t = new Texture(this, desc, format, usage, pool);
     if (!t->valid())
     {
-        pf::logError("d3d9: out of texture memory for %ux%u format 0x%x", width, height, format);
+        delete t;
+        Buffer::releaseIdleRings();
+        gpu().drainPending();
+        t = new Texture(this, desc, format, usage, pool);
+    }
+    if (!t->valid() && !target && levels == 0 && desc.levels > 1)
+    {
+        delete t;
+        desc.levels = 1;
+        t = new Texture(this, desc, format, usage, pool);
+    }
+    // Render targets (e.g. Carbon's 1024x1024 car vinyl target sub_715150) are never LockRect'd by the guest, and
+    // SetRenderTarget + D3DXLoadSurfaceFromSurface handle smaller target dimensions seamlessly. Halving rescues OOM
+    // instead of returning a null pointer that crashes Carbon.
+    for (int halve = 0; !t->valid() && target && desc.width >= 256 && desc.height >= 256 && halve < 2; ++halve)
+    {
+        delete t;
+        desc.width >>= 1;
+        desc.height >>= 1;
+        t = new Texture(this, desc, format, usage, pool);
+        if (t->valid())
+            pf::logInfo("d3d9: render target %ux%u format 0x%x rescued at %ux%u after OOM",
+                        width, height, format, unsigned(desc.width), unsigned(desc.height));
+    }
+    if (!t->valid())
+    {
+        delete t;
+        desc.allowPhycont = true;
+        t = new Texture(this, desc, format, usage, pool);
+        if (t->valid())
+            pf::logInfo("d3d9: texture %ux%u format 0x%x (usage 0x%x pool %u) rescued via dedicated phycont after OOM",
+                        unsigned(desc.width), unsigned(desc.height), format, unsigned(usage), unsigned(pool));
+    }
+    if (!t->valid())
+    {
+        pf::logError("d3d9: out of texture memory for %ux%u format 0x%x (usage 0x%x pool %u)",
+                     width, height, format, unsigned(usage), unsigned(pool));
         delete t;
         return D3DERR_OUTOFVIDEOMEMORY;
     }
@@ -908,6 +1183,27 @@ HRESULT Device::CreateCubeTexture(WinApplication* app, x86::CPU& cpu, UINT edge,
     Texture* t = new Texture(this, desc, format, usage, pool);
     if (!t->valid())
     {
+        delete t;
+        Buffer::releaseIdleRings();
+        gpu().drainPending();
+        t = new Texture(this, desc, format, usage, pool);
+    }
+    if (!t->valid() && !target && levels == 0 && desc.levels > 1)
+    {
+        delete t;
+        desc.levels = 1;
+        t = new Texture(this, desc, format, usage, pool);
+    }
+    if (!t->valid())
+    {
+        delete t;
+        desc.allowPhycont = true;
+        t = new Texture(this, desc, format, usage, pool);
+        if (t->valid())
+            pf::logInfo("d3d9: cube texture %u format 0x%x rescued via dedicated phycont after OOM", edge, format);
+    }
+    if (!t->valid())
+    {
         pf::logError("d3d9: out of texture memory for cube %u format 0x%x", edge, format);
         delete t;
         return D3DERR_OUTOFVIDEOMEMORY;
@@ -924,6 +1220,13 @@ HRESULT Device::CreateVertexBuffer(WinApplication* app, x86::CPU& cpu, UINT leng
     if (!buffer || !length)
         return D3DERR_INVALIDCALL;
     Buffer* b = new Buffer(this, KindVertexBuffer, length, usage, pool, fvf);
+    if (!b->valid())
+    {
+        delete b;
+        Buffer::releaseIdleRings();
+        gpu().drainPending();
+        b = new Buffer(this, KindVertexBuffer, length, usage, pool, fvf, true);
+    }
     if (!b->valid())
     {
         pf::logError("d3d9: out of memory for a vertex buffer of %u bytes", length);
@@ -947,6 +1250,13 @@ HRESULT Device::CreateIndexBuffer(WinApplication* app, x86::CPU& cpu, UINT lengt
         return D3DERR_INVALIDCALL;
     }
     Buffer* b = new Buffer(this, KindIndexBuffer, length, usage, pool, format);
+    if (!b->valid())
+    {
+        delete b;
+        Buffer::releaseIdleRings();
+        gpu().drainPending();
+        b = new Buffer(this, KindIndexBuffer, length, usage, pool, format, true);
+    }
     if (!b->valid())
     {
         pf::logError("d3d9: out of memory for an index buffer of %u bytes", length);
@@ -1016,6 +1326,7 @@ HRESULT Device::SetRenderTarget(WinApplication* app, x86::CPU& cpu, DWORD index,
     bindSlot(m_state.target, surface);
     // A new render target resets the viewport to the whole target.
     m_state.viewport = D3DVIEWPORT9{ 0, 0, surface->width(), surface->height(), 0.0f, 1.0f };
+    m_viewportValid = false;
     recordWords(CmdViewport, &m_state.viewport, sizeof(D3DVIEWPORT9) / 4);
     return D3D_OK;
 }
@@ -1330,6 +1641,7 @@ HRESULT Device::SetViewport(WinApplication* app, x86::CPU& cpu, const D3DVIEWPOR
     if (sameWords(&m_state.viewport, viewport, sizeof(D3DVIEWPORT9) / 4))
         return D3D_OK;
     m_state.viewport = *viewport;
+    m_viewportValid = false;
     recordWords(CmdViewport, viewport, sizeof(D3DVIEWPORT9) / 4);
     return D3D_OK;
 }
@@ -1459,13 +1771,15 @@ HRESULT Device::SetTexture(WinApplication* app, x86::CPU& cpu, DWORD stage, Obje
         D3D_LOG_ONCE("d3d9: texture stage %u ignored", stage);
         return D3D_OK;
     }
+    const uint32_t bit = stage < render::MaxSamplers ? (uint32_t(DeviceTexture) << (stage * 8)) : 0u;
+    if (m_state.textures[stage] == texture && (m_deviceSamplers & bit) == bit)
+        return D3D_OK;
     if (texture && texture->kind() != KindTexture && texture->kind() != KindCubeTexture
         && texture->kind() != KindVolumeTexture)
         return D3DERR_INVALIDCALL;
     if (texture && texture->kind() == KindVolumeTexture)
         D3D_LOG_ONCE("d3d9: volume texture bound to stage %u: samples nothing yet", stage);
-    if (stage < render::MaxSamplers)
-        m_deviceSamplers |= uint32_t(DeviceTexture) << (stage * 8);
+    m_deviceSamplers |= bit;
     bindSlot(m_state.textures[stage], texture);
     return D3D_OK;
 }

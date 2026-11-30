@@ -1,5 +1,8 @@
 #include <platform/texture.h>
 #include <cstring>
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 
 namespace pf { namespace texture {
 
@@ -76,17 +79,124 @@ uint32_t swizzleIndex(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 namespace
 {
 
+// Compacts even bits of v to the low 16 bits (inverse of spread).
+inline uint32_t compact(uint32_t v)
+{
+    v &= 0x55555555u;
+    v = (v | (v >> 1)) & 0x33333333u;
+    v = (v | (v >> 2)) & 0x0f0f0f0fu;
+    v = (v | (v >> 4)) & 0x00ff00ffu;
+    v = (v | (v >> 8)) & 0x0000ffffu;
+    return v;
+}
+
 template <uint32_t Unit>
 inline void copyUnit(uint8_t* to, const uint8_t* from)
 {
     memcpy(to, from, Unit);
 }
 
-// Power-of-two levels: per row the y bits and tile, per texel the x bits by incrementing over the odd bit positions.
+// Contiguous 64/128/256-byte burst transfer for uncached CDRAM <-> L1 stack tile buffer.
+template <uint32_t Bytes>
+inline void copyTileBurst(uint8_t* dst, const uint8_t* src)
+{
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    static_assert((Bytes & 15u) == 0, "tile size must be multiple of 16");
+    for (uint32_t off = 0; off < Bytes; off += 16)
+        vst1q_u8(dst + off, vld1q_u8(src + off));
+#else
+    memcpy(dst, src, Bytes);
+#endif
+}
+
+// Sequential Morton-order 4x4 tiled swizzle/unswizzle for power-of-two levels with min(w, h) >= 4.
+// Keeps EVERY access to uncached GPU/CDRAM memory strictly sequential in 64/128/256-byte NEON bursts while
+// scattering/gathering 4x4 tiles inside L1/L2-cached guest RAM (eliminates uncached CDRAM read-back stalls).
+template <uint32_t Unit, bool Swizzle>
+void convertPow2Tiled4x4(uint32_t w, uint32_t h, uint8_t* linear, const uint8_t* linearIn, uint32_t pitch,
+                         uint8_t* swizzled, const uint8_t* swizzledIn)
+{
+    const uint32_t minSize = w < h ? w : h;
+    const uint32_t numMajor = w > h ? (w / minSize) : (h / minSize);
+    const uint32_t subTiles = (minSize * minSize) >> 4;
+    const bool wide = w > h;
+    constexpr uint32_t TileBytes = 16u * Unit;
+    alignas(16) uint8_t buf[TileBytes];
+
+    // Exact Morton indices inside a 4x4 sub-tile: m = spread(ly) | (spread(lx) << 1).
+    // Row 0: {0, 2, 8, 10}, Row 1: {1, 3, 9, 11}, Row 2: {4, 6, 12, 14}, Row 3: {5, 7, 13, 15}.
+    size_t sOff = 0;
+    for (uint32_t maj = 0; maj < numMajor; ++maj)
+    {
+        const uint32_t bx = wide ? (maj * minSize) : 0u;
+        const uint32_t by = wide ? 0u : (maj * minSize);
+        for (uint32_t st = 0; st < subTiles; ++st, sOff += TileBytes)
+        {
+            const uint32_t y0 = by + (compact(st) << 2);
+            const uint32_t x0 = bx + (compact(st >> 1) << 2);
+            const size_t base = size_t(y0) * pitch + size_t(x0) * Unit;
+            if (Swizzle)
+            {
+                const uint8_t* r0 = linearIn + base;
+                const uint8_t* r1 = r0 + pitch;
+                const uint8_t* r2 = r1 + pitch;
+                const uint8_t* r3 = r2 + pitch;
+                copyUnit<Unit>(buf +  0 * Unit, r0 + 0 * Unit);
+                copyUnit<Unit>(buf +  2 * Unit, r0 + 1 * Unit);
+                copyUnit<Unit>(buf +  8 * Unit, r0 + 2 * Unit);
+                copyUnit<Unit>(buf + 10 * Unit, r0 + 3 * Unit);
+                copyUnit<Unit>(buf +  1 * Unit, r1 + 0 * Unit);
+                copyUnit<Unit>(buf +  3 * Unit, r1 + 1 * Unit);
+                copyUnit<Unit>(buf +  9 * Unit, r1 + 2 * Unit);
+                copyUnit<Unit>(buf + 11 * Unit, r1 + 3 * Unit);
+                copyUnit<Unit>(buf +  4 * Unit, r2 + 0 * Unit);
+                copyUnit<Unit>(buf +  6 * Unit, r2 + 1 * Unit);
+                copyUnit<Unit>(buf + 12 * Unit, r2 + 2 * Unit);
+                copyUnit<Unit>(buf + 14 * Unit, r2 + 3 * Unit);
+                copyUnit<Unit>(buf +  5 * Unit, r3 + 0 * Unit);
+                copyUnit<Unit>(buf +  7 * Unit, r3 + 1 * Unit);
+                copyUnit<Unit>(buf + 13 * Unit, r3 + 2 * Unit);
+                copyUnit<Unit>(buf + 15 * Unit, r3 + 3 * Unit);
+                copyTileBurst<TileBytes>(swizzled + sOff, buf);
+            }
+            else
+            {
+                copyTileBurst<TileBytes>(buf, swizzledIn + sOff);
+                uint8_t* r0 = linear + base;
+                uint8_t* r1 = r0 + pitch;
+                uint8_t* r2 = r1 + pitch;
+                uint8_t* r3 = r2 + pitch;
+                copyUnit<Unit>(r0 + 0 * Unit, buf +  0 * Unit);
+                copyUnit<Unit>(r0 + 1 * Unit, buf +  2 * Unit);
+                copyUnit<Unit>(r0 + 2 * Unit, buf +  8 * Unit);
+                copyUnit<Unit>(r0 + 3 * Unit, buf + 10 * Unit);
+                copyUnit<Unit>(r1 + 0 * Unit, buf +  1 * Unit);
+                copyUnit<Unit>(r1 + 1 * Unit, buf +  3 * Unit);
+                copyUnit<Unit>(r1 + 2 * Unit, buf +  9 * Unit);
+                copyUnit<Unit>(r1 + 3 * Unit, buf + 11 * Unit);
+                copyUnit<Unit>(r2 + 0 * Unit, buf +  4 * Unit);
+                copyUnit<Unit>(r2 + 1 * Unit, buf +  6 * Unit);
+                copyUnit<Unit>(r2 + 2 * Unit, buf + 12 * Unit);
+                copyUnit<Unit>(r2 + 3 * Unit, buf + 14 * Unit);
+                copyUnit<Unit>(r3 + 0 * Unit, buf +  5 * Unit);
+                copyUnit<Unit>(r3 + 1 * Unit, buf +  7 * Unit);
+                copyUnit<Unit>(r3 + 2 * Unit, buf + 13 * Unit);
+                copyUnit<Unit>(r3 + 3 * Unit, buf + 15 * Unit);
+            }
+        }
+    }
+}
+
+// Power-of-two levels (tiny mips with min(w, h) < 4): per row the y bits and tile, per texel the x bits.
 template <uint32_t Unit, bool Swizzle>
 void convertPow2(uint32_t w, uint32_t h, uint8_t* linear, const uint8_t* linearIn, uint32_t pitch, uint8_t* swizzled,
                  const uint8_t* swizzledIn)
 {
+    if (w >= 4 && h >= 4)
+    {
+        convertPow2Tiled4x4<Unit, Swizzle>(w, h, linear, linearIn, pitch, swizzled, swizzledIn);
+        return;
+    }
     const uint32_t minSize = w < h ? w : h;
     const uint32_t k = log2(minSize);
     const uint32_t mask = minSize - 1;
@@ -289,35 +399,126 @@ uint8_t minAlpha(Format format, uint32_t width, uint32_t height, uint32_t level,
         {
             const uint8_t* row = in + size_t(y) * pitch;
             for (uint32_t x = 0; x < w; ++x)
-                lowest = row[x * 4 + 3] < lowest ? row[x * 4 + 3] : lowest;
+            {
+                const uint32_t a = row[x * 4 + 3];
+                if (a < lowest)
+                {
+                    lowest = a;
+                    if (!lowest)
+                        return 0;
+                }
+            }
         }
         return uint8_t(lowest);
     }
     if (!isBlock(format))
         return 0;
     const uint32_t bw = levelUnits(format, width, level), bh = levelUnits(format, height, level);
+    if (format == FormatBC1)
+    {
+        for (uint32_t by = 0; by < bh; ++by)
+        {
+            const uint8_t* row = in + size_t(by) * pitch;
+            const bool fullRow = by * 4 + 4 <= h;
+            for (uint32_t bx = 0; bx < bw; ++bx)
+            {
+                const uint8_t* block = row + size_t(bx) * 8;
+                const uint16_t c0 = uint16_t(block[0] | (block[1] << 8));
+                const uint16_t c1 = uint16_t(block[2] | (block[3] << 8));
+                if (c0 > c1)
+                    continue; // 4-color opaque BC1 block: all 16 pixels have alpha 255
+                const uint32_t bits = uint32_t(block[4]) | (uint32_t(block[5]) << 8)
+                                    | (uint32_t(block[6]) << 16) | (uint32_t(block[7]) << 24);
+                const uint32_t mask3 = bits & (bits >> 1) & 0x55555555u;
+                if (!mask3)
+                    continue;
+                if (fullRow && bx * 4 + 4 <= w)
+                    return 0;
+                for (uint32_t i = 0; i < 16; ++i)
+                {
+                    if ((mask3 & (1u << (2 * i))) && bx * 4 + (i & 3) < w && by * 4 + (i >> 2) < h)
+                        return 0;
+                }
+            }
+        }
+        return 255;
+    }
+    if (format == FormatBC2)
+    {
+        for (uint32_t by = 0; by < bh && lowest; ++by)
+        {
+            const uint8_t* row = in + size_t(by) * pitch;
+            const bool fullRow = by * 4 + 4 <= h;
+            for (uint32_t bx = 0; bx < bw && lowest; ++bx)
+            {
+                const uint8_t* block = row + size_t(bx) * 16;
+                uint64_t a64;
+                memcpy(&a64, block, 8);
+                if (a64 == 0xffffffffffffffffULL)
+                    continue;
+                const bool fullBlock = fullRow && bx * 4 + 4 <= w;
+                for (uint32_t i = 0; i < 16; ++i)
+                {
+                    if (!fullBlock && (bx * 4 + (i & 3) >= w || by * 4 + (i >> 2) >= h))
+                        continue;
+                    const uint32_t a = uint32_t((a64 >> (i * 4)) & 15u) * 17u;
+                    if (a < lowest)
+                    {
+                        lowest = a;
+                        if (!lowest)
+                            return 0;
+                    }
+                }
+            }
+        }
+        return uint8_t(lowest);
+    }
+    // FormatBC3: precompute 8-entry LUT once per block (and skip opaque blocks immediately when a0 > a1 && a1 >= lowest).
     for (uint32_t by = 0; by < bh && lowest; ++by)
     {
+        const uint8_t* row = in + size_t(by) * pitch;
+        const bool fullRow = by * 4 + 4 <= h;
         for (uint32_t bx = 0; bx < bw && lowest; ++bx)
         {
-            const uint8_t* block = in + size_t(by) * pitch + size_t(bx) * unitBytes(format);
-            const uint8_t* color = format == FormatBC1 ? block : block + 8;
-            const uint16_t c0 = uint16_t(color[0] | color[1] << 8), c1 = uint16_t(color[2] | color[3] << 8);
-            const bool threeColor = format == FormatBC1 && c0 <= c1;
-            const uint32_t bits = uint32_t(color[4]) | uint32_t(color[5]) << 8 | uint32_t(color[6]) << 16
-                                | uint32_t(color[7]) << 24;
-            for (uint32_t i = 0; i < 16; ++i)
+            const uint8_t* block = row + size_t(bx) * 16;
+            const uint32_t a0 = block[0], a1 = block[1];
+            if (a0 > a1 && a1 >= lowest)
+                continue;
+            uint8_t lut[8];
+            lut[0] = uint8_t(a0);
+            lut[1] = uint8_t(a1);
+            if (a0 > a1)
             {
-                if (bx * 4 + (i & 3) >= w || by * 4 + (i >> 2) >= h)
+                lut[2] = uint8_t((6 * a0 + 1 * a1) / 7);
+                lut[3] = uint8_t((5 * a0 + 2 * a1) / 7);
+                lut[4] = uint8_t((4 * a0 + 3 * a1) / 7);
+                lut[5] = uint8_t((3 * a0 + 4 * a1) / 7);
+                lut[6] = uint8_t((2 * a0 + 5 * a1) / 7);
+                lut[7] = uint8_t((1 * a0 + 6 * a1) / 7);
+            }
+            else
+            {
+                lut[2] = uint8_t((4 * a0 + 1 * a1) / 5);
+                lut[3] = uint8_t((3 * a0 + 2 * a1) / 5);
+                lut[4] = uint8_t((2 * a0 + 3 * a1) / 5);
+                lut[5] = uint8_t((1 * a0 + 4 * a1) / 5);
+                lut[6] = 0;
+                lut[7] = 255;
+            }
+            uint64_t bits = uint64_t(block[2]) | (uint64_t(block[3]) << 8) | (uint64_t(block[4]) << 16)
+                          | (uint64_t(block[5]) << 24) | (uint64_t(block[6]) << 32) | (uint64_t(block[7]) << 40);
+            const bool fullBlock = fullRow && bx * 4 + 4 <= w;
+            for (uint32_t i = 0; i < 16; ++i, bits >>= 3)
+            {
+                if (!fullBlock && (bx * 4 + (i & 3) >= w || by * 4 + (i >> 2) >= h))
                     continue;
-                uint32_t a = 255;
-                if (format == FormatBC2)
-                    a = ((block[i / 2] >> ((i & 1) * 4)) & 15) * 17;
-                else if (format == FormatBC3)
-                    a = bc3Alpha(block, i);
-                else if (threeColor && ((bits >> (2 * i)) & 3) == 3)
-                    a = 0;
-                lowest = a < lowest ? a : lowest;
+                const uint32_t a = lut[bits & 7u];
+                if (a < lowest)
+                {
+                    lowest = a;
+                    if (!lowest)
+                        return 0;
+                }
             }
         }
     }

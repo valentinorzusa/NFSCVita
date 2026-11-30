@@ -17,6 +17,25 @@ namespace win32 { namespace d3d9
 static_assert(sizeof(DrawRecord) % 4 == 0, "DrawRecord is whole words");
 static_assert(sizeof(FixedState) % 4 == 0, "FixedState is whole words");
 
+static std::atomic<bool> s_inFrontend{false};
+static std::atomic<bool> s_inMenu{false};
+
+void setMenuState(bool frontend, bool menu)
+{
+    s_inFrontend.store(frontend, std::memory_order_relaxed);
+    s_inMenu.store(menu, std::memory_order_relaxed);
+}
+
+bool inFrontend()
+{
+    return s_inFrontend.load(std::memory_order_relaxed);
+}
+
+bool inMenu()
+{
+    return s_inMenu.load(std::memory_order_relaxed);
+}
+
 namespace
 {
 
@@ -198,10 +217,14 @@ AlphaResult Resolver::alphaTestResult(const DrawRecord& record, const render::Dr
                                       const float* own, const float* shared) const
 {
     const render::DrawState& state = draw.state;
+    float alphaScale = 2.0f;
+    bool carbonWorld = false;
+    bool texAlphaOnly = false;
     switch (state.fragmentProgram)
     {
     case render::FpWorldReflect:
     case render::FpWorldHeadlightReflect:
+    case render::FpCSky:
         // Alpha 1: the programs discard when test[0] < test[1].
         return test[0] < test[1] ? AlphaThreshold : AlphaElided;
     case render::FpWorld:
@@ -217,6 +240,26 @@ AlphaResult Resolver::alphaTestResult(const DrawRecord& record, const render::Dr
         if (state.vertexProgram != render::VpCar)
             return AlphaProgram;
         break;
+    case render::FpCWorld:
+    case render::FpCWorldHeadlight:
+        // Carbon world: c.a = texel.a * lerp(vertex.a, uPowerBrightness.w, uPowerBrightness.z) (1x, no *2).
+        if (state.vertexProgram != render::VpCWorld && state.vertexProgram != render::VpCWorldHeadlight)
+            return AlphaProgram;
+        alphaScale = 1.0f;
+        carbonWorld = true;
+        break;
+    case render::FpCCar:
+    case render::FpCCarReflect:
+        // Carbon car: c.a = texel.a * vDiffuse.a (1x, no *2).
+        if (state.vertexProgram != render::VpCCar && state.vertexProgram != render::VpCCarReflect)
+            return AlphaProgram;
+        alphaScale = 1.0f;
+        break;
+    case render::FpCScreen:
+        // Carbon screen: c.a = texel.a (1x, no vertex colour).
+        alphaScale = 1.0f;
+        texAlphaOnly = true;
+        break;
     default:
         return AlphaProgram;
     }
@@ -228,13 +271,37 @@ AlphaResult Resolver::alphaTestResult(const DrawRecord& record, const render::Dr
     if (!texel)
         return AlphaTexture;
     float factor;
-    if (state.fragmentProgram == render::FpCar)
+    if (texAlphaOnly)
+    {
+        factor = 1.0f;
+    }
+    else if (state.fragmentProgram == render::FpCar || state.fragmentProgram == render::FpCCar
+             || state.fragmentProgram == render::FpCCarReflect)
     {
         float diffuse;
         if (!own || !effectCarDiffuseAlpha(record.effect, own, shared, &diffuse))
             return AlphaCarConstants;
         // Rounded down to a multiple of 1/255.
         factor = float(int(diffuse * 255.0f)) / 255.0f;
+    }
+    else if (carbonWorld)
+    {
+        float overrideFlag = 0.0f, overrideAlpha = 0.0f;
+        if (!effectCarbonWorldAlpha(own, &overrideFlag, &overrideAlpha))
+            return AlphaProgram;
+        if (overrideFlag == 1.0f)
+        {
+            factor = overrideAlpha < 0.0f ? 0.0f : overrideAlpha > 1.0f ? 1.0f : overrideAlpha;
+        }
+        else
+        {
+            const uint8_t vertex = vertexAlpha(record, draw);
+            if (!vertex && overrideFlag == 0.0f)
+                return AlphaVertex;
+            const float va = float(vertex) / 255.0f;
+            factor = overrideFlag == 0.0f ? va : (va + (overrideAlpha - va) * overrideFlag);
+            factor = factor < 0.0f ? 0.0f : factor > 1.0f ? 1.0f : factor;
+        }
     }
     else
     {
@@ -244,7 +311,7 @@ AlphaResult Resolver::alphaTestResult(const DrawRecord& record, const render::Dr
         factor = float(vertex) / 255.0f;
     }
     // Two steps below the lowest product for filtering and interpolation rounding.
-    const float lowest = float(texel) / 255.0f * factor * 2.0f - 2.0f / 255.0f;
+    const float lowest = float(texel) / 255.0f * factor * alphaScale - 2.0f / 255.0f;
     return test[0] * std::min(lowest, 1.0f) >= test[1] ? AlphaElided : AlphaThreshold;
 }
 
@@ -325,7 +392,7 @@ bool Resolver::fillState(render::Frame& f, const DrawRecord& record, render::Dra
             alphaEnabled = b.alphaTest;
             alphaRef = b.alphaRef;
         }
-        source = 1u + effect.own + (uint32_t(effect.pass) << 16);
+        source = 1u + effect.own + (uint32_t(effect.pass) << 16) + (uint32_t(effect.pad[1]) << 24);
         if (source != m_lastEffect)
             ++m_effectVersion;
         m_lastEffect = source;
@@ -390,6 +457,7 @@ bool Resolver::fillState(render::Frame& f, const DrawRecord& record, render::Dra
         state.factorOutput = factor.output;
     }
 
+    const bool feBright = effect.kind == NoEffect && inMenu();
     ConstantsKey key;
     memset(&key, 0, sizeof(key));
     key.source = source;
@@ -399,7 +467,7 @@ bool Resolver::fillState(render::Frame& f, const DrawRecord& record, render::Dra
     memcpy(key.blendFactor, factor.factor, sizeof(key.blendFactor));
     key.vertexProgram = state.vertexProgram;
     key.fragmentProgram = state.fragmentProgram;
-    key.texComponents = uint8_t(record.texComponents | (positionT ? 0x80 : 0));
+    key.texComponents = uint8_t(record.texComponents | (positionT ? 0x80 : 0) | (feBright ? 0x40 : 0));
     key.alphaTest = state.alphaTest;
     if (m_keyValid && sameWords(&key, &m_key, sizeof(key) / 4))
     {
@@ -454,6 +522,14 @@ bool Resolver::fillState(render::Frame& f, const DrawRecord& record, render::Dra
         memset(&p, 0, sizeof(p));
         memcpy(p.textureMask, fixed.textureMask, sizeof(p.textureMask));
         memcpy(p.scale, fixed.scale, sizeof(p.scale));
+        if (feBright)
+        {
+            static pf::LazyFloat s_menuBrightness_setting;
+            const float s_menuBrightness = s_menuBrightness_setting.get("menu_brightness", 1.25f, 0.1001f, 4.0f);
+            p.scale[0] *= s_menuBrightness;
+            p.scale[1] *= s_menuBrightness;
+            p.scale[2] *= s_menuBrightness;
+        }
         memcpy(p.addMask, fixed.addMask, sizeof(p.addMask));
     }
     if (fc && fragmentFloats >= 2)

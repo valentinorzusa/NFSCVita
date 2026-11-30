@@ -103,7 +103,20 @@ static std::string moveToRoot(const std::string& path)
     // English string 0x193548ec, "SHADOW" the backup's). A lower-cased "aname" folder came back as alias "aname" and
     // the load opened "Aaname/Aaname". The memory card is case-insensitive, so lookups still match any case.
     const bool keepCase = rest.size() >= 5 && strncasecmp(rest.c_str(), "save", 4) == 0 && isSeparator(rest[4]);
-    return root + pf::resolveCase(root, normalizePath(rest, keepCase));
+    const std::string norm = normalizePath(rest, keepCase);
+    std::string resolved = root + pf::resolveCase(root, norm);
+    // Hardware movies (src/nfsc/movies.cpp): if a .vp6 is missing (deleted to save space) but its converted .mp4
+    // exists beside it, let Carbon's existence checks (sub_6b2360) see the .mp4 so MoviePlayer::Play still runs.
+    if (rest.size() > 4 && strcasecmp(rest.c_str() + rest.size() - 4, ".vp6") == 0
+        && access(resolved.c_str(), F_OK) != 0)
+    {
+        std::string mp4Rest = rest.substr(0, rest.size() - 4) + ".mp4";
+        const std::string mp4Norm = normalizePath(mp4Rest, false);
+        std::string mp4Resolved = root + pf::resolveCase(root, mp4Norm);
+        if (access(mp4Resolved.c_str(), F_OK) == 0)
+            return mp4Resolved;
+    }
+    return resolved;
 }
 
 // Lower-cases, converts separators and collapses repeats; the Vita filesystem is case-insensitive.
@@ -255,7 +268,7 @@ void File::initReadFilter()
     for (const ReadFilterEntry& entry : s_readFilters)
     {
         if (m_filename.size() >= entry.suffix.size()
-            && m_filename.compare(m_filename.size() - entry.suffix.size(), entry.suffix.size(), entry.suffix) == 0)
+            && strcasecmp(m_filename.c_str() + m_filename.size() - entry.suffix.size(), entry.suffix.c_str()) == 0)
             m_readFilter = entry.filter;
     }
 }
@@ -297,13 +310,38 @@ void File::untrack()
         s_parked.fetch_sub(1, std::memory_order_relaxed);
 }
 
+static bool isPinnedStreamFile(const std::string& path)
+{
+    if (path.size() < 4)
+        return false;
+    const char* ext = path.c_str() + path.size() - 4;
+    return ext[0] == '.' && (ext[1] == 'b' || ext[1] == 'B')
+        && (ext[2] == 'u' || ext[2] == 'U') && (ext[3] == 'n' || ext[3] == 'N');
+}
+
 // Under s_cacheLock: closes the descriptor of the least recently used idle file; false if none is idle.
+// Prefer keeping .bun track/world streaming bundles open so pursuits/8-car races with 80+ audio handles never
+// stall track streaming on descriptor close/reopen/seek; fall back to parking a .bun only if nothing else is idle.
 bool parkOneLocked()
 {
     File* victim = nullptr;
+    File* bunFallback = nullptr;
     for (File* f : s_tracked)
-        if (f->m_file >= 0 && !f->m_parked && f->m_busy == 0 && (!victim || f->m_lastUse < victim->m_lastUse))
+    {
+        if (f->m_file < 0 || f->m_parked || f->m_busy != 0)
+            continue;
+        if (isPinnedStreamFile(f->m_filename))
+        {
+            if (!bunFallback || f->m_lastUse < bunFallback->m_lastUse)
+                bunFallback = f;
+        }
+        else if (!victim || f->m_lastUse < victim->m_lastUse)
+        {
             victim = f;
+        }
+    }
+    if (!victim)
+        victim = bunFallback;
     if (!s_limitLogged)
     {
         s_limitLogged = true;

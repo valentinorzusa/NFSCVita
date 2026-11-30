@@ -52,6 +52,35 @@ private:
     static x86::reg32 grainFrames(x86::reg32 sampleRate);
     bool configurePort(x86::reg32 rate);
 
+    // Optional PS Vita speaker conditioning chain (4-band RBJ biquad EQ + makeup gain + stereo-linked peak limiter
+    // + C1 rational soft-clipper). Runs only on the audio thread; bypassed cleanly when speaker_eq=off and boost=0.
+    struct Biquad
+    {
+        float b0, b1, b2, na1, na2; // na1 = -a1, na2 = -a2 for TDF-II vmla
+        float s1[2], s2[2];         // stereo TDF-II state (L, R)
+
+        void setIdentity();
+        void setHighPass(float fs, float f0, float Q);
+        void setPeak(float fs, float f0, float Q, float gainDb);
+        void setHighShelf(float fs, float f0, float Q, float gainDb);
+    };
+    struct SpeakerDsp
+    {
+        bool   eqEnabled;
+        bool   active;
+        bool   stage4Active;
+        float  boostDb;
+        float  makeupGain;
+        float  limAtk;
+        float  limRel;
+        float  limEnv;
+        Biquad stages[4];
+
+        void initFromConfig();
+        void configure(x86::reg32 sampleRate);
+        void process(const x86::sreg32* in, x86::sreg16* out, x86::reg32 frames);
+    };
+
 private:
     int                         m_port;
     pf::Mutex                   m_mutex;
@@ -62,6 +91,7 @@ private:
     std::atomic<x86::reg32>     m_requestedRate;
     std::atomic<bool>           m_running;
     pf::Thread*                 m_thread;
+    SpeakerDsp                  m_dsp;
     x86::sreg32                 m_accumulator[s_maxGrain * s_channelCount];
     x86::sreg16                 m_output[s_maxGrain * s_channelCount];
 };
@@ -90,8 +120,8 @@ public:
     void play(bool looping);
     void stop();
     bool playing() const;
-    // Guest address of the buffer memory.
-    x86::reg32 lock() const;
+    // Guest address of the buffer memory; marks the buffer locked for streaming underrun protection.
+    x86::reg32 lock();
     // The game has written new data.
     void unlock();
     // Byte offset of the next frame the mixer reads; everything before it has been mixed.
@@ -115,7 +145,7 @@ private:
     AudioDevice*        m_device;
     x86::reg32          m_bufferSize;
     MemMap*             m_memmap;
-    const x86::reg8*    m_data;
+    x86::reg8*          m_data;
     AudioFormat         m_format;
     x86::reg32          m_position;     // play cursor in bytes, frame aligned
     x86::reg32          m_staleFrames;  // frames mixed since the last unlock, up to one lap
@@ -124,6 +154,8 @@ private:
     x86::sreg32         m_volume;
     x86::sreg32         m_pan;
     x86::sreg32         m_gain[AudioDevice::s_channelCount];
+    uint8_t             m_unlockCount;
+    bool                m_locked;
     bool                m_playing;
     bool                m_looping;
     bool                m_primary;

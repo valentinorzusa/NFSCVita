@@ -18,7 +18,9 @@
 #include <psp2/kernel/processmgr.h>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <map>
+#include <sys/time.h>
 
 namespace win32
 {
@@ -204,9 +206,27 @@ BOOL SetWaitableTimer(WinApplication* app, x86::CPU& cpu, HANDLE hTimer, const x
     return 1;
 }
 
+// UTC wall clock matching GetSystemTimeAsFileTime (gettimeofday): EA's timer thread 0x0088cc9c computes
+// absolute FILETIME deadlines from GetSystemTime -> SystemTimeToFileTime and passes them to SetWaitableTimer.
+// Returning local time here made deadlines hours in the past in non-UTC timezones (e.g. UTC-3 -> 13,000 Hz spin!).
 void GetSystemTime(WinApplication* app, x86::CPU& cpu, LPSYSTEMTIME lpSystemTime)
 {
-    GetLocalTime(app, cpu, lpSystemTime);
+    RC_USE(app);
+    RC_USE(cpu);
+    if (!lpSystemTime)
+        return;
+    struct timeval now;
+    gettimeofday(&now, nullptr);
+    struct tm utc{};
+    gmtime_r(&now.tv_sec, &utc);
+    lpSystemTime->wYear = WORD(utc.tm_year + 1900);
+    lpSystemTime->wMonth = WORD(utc.tm_mon + 1);
+    lpSystemTime->wDayOfWeek = WORD(utc.tm_wday);
+    lpSystemTime->wDay = WORD(utc.tm_mday);
+    lpSystemTime->wHour = WORD(utc.tm_hour);
+    lpSystemTime->wMinute = WORD(utc.tm_min);
+    lpSystemTime->wSecond = WORD(utc.tm_sec);
+    lpSystemTime->wMilliseconds = WORD(now.tv_usec / 1000);
 }
 
 BOOL SystemTimeToFileTime(WinApplication* app, x86::CPU& cpu, const SYSTEMTIME* st, LPFILETIME lpFileTime)
@@ -523,25 +543,65 @@ int WSARecv(WinApplication* app, x86::CPU& cpu, x86::reg32 s, x86::reg32 lpBuffe
             x86::reg32 lpNumberOfBytesRecvd, x86::reg32 lpFlags, x86::reg32 lpOverlapped,
             x86::reg32 lpCompletionRoutine)
 {
-    RC_USE(app); RC_USE(cpu); RC_USE(s); RC_USE(lpBuffers); RC_USE(dwBufferCount); RC_USE(lpNumberOfBytesRecvd);
-    RC_USE(lpFlags); RC_USE(lpOverlapped); RC_USE(lpCompletionRoutine);
-    return SOCKET_ERROR;
+    RC_USE(lpCompletionRoutine);
+    if (!virtualNet() || !lpBuffers || dwBufferCount == 0)
+        return SOCKET_ERROR;
+    const DWORD flags = lpFlags ? crt::ld32(lpFlags) : 0;
+    const DWORD bufLen = crt::ld32(lpBuffers);
+    const x86::reg32 bufPtr = crt::ld32(lpBuffers + 4);
+    const int n = recv(app, cpu, s, bufPtr, int(bufLen), int(flags));
+    if (n < 0)
+        return SOCKET_ERROR;
+    if (lpNumberOfBytesRecvd)
+        crt::st32(lpNumberOfBytesRecvd, x86::reg32(n));
+    if (lpFlags)
+        crt::st32(lpFlags, 0);
+    if (lpOverlapped)
+    {
+        const HANDLE ev = crt::ld32(lpOverlapped + 16);
+        if (ev)
+            kernel32::SetEvent(app, cpu, ev);
+    }
+    return 0;
 }
 
 int WSARecvFrom(WinApplication* app, x86::CPU& cpu, x86::reg32 s, x86::reg32 lpBuffers, DWORD dwBufferCount,
                 x86::reg32 lpNumberOfBytesRecvd, x86::reg32 lpFlags, x86::reg32 lpFrom, x86::reg32 lpFromlen,
                 x86::reg32 lpOverlapped, x86::reg32 lpCompletionRoutine)
 {
-    RC_USE(app); RC_USE(cpu); RC_USE(s); RC_USE(lpBuffers); RC_USE(dwBufferCount); RC_USE(lpNumberOfBytesRecvd);
-    RC_USE(lpFlags); RC_USE(lpFrom); RC_USE(lpFromlen); RC_USE(lpOverlapped); RC_USE(lpCompletionRoutine);
-    return SOCKET_ERROR;
+    RC_USE(lpCompletionRoutine);
+    if (!virtualNet() || !lpBuffers || dwBufferCount == 0)
+        return SOCKET_ERROR;
+    const DWORD flags = lpFlags ? crt::ld32(lpFlags) : 0;
+    const DWORD bufLen = crt::ld32(lpBuffers);
+    const x86::reg32 bufPtr = crt::ld32(lpBuffers + 4);
+    const int n = recvfrom(app, cpu, s, bufPtr, int(bufLen), int(flags), lpFrom, lpFromlen);
+    if (n < 0)
+        return SOCKET_ERROR;
+    if (lpNumberOfBytesRecvd)
+        crt::st32(lpNumberOfBytesRecvd, x86::reg32(n));
+    if (lpFlags)
+        crt::st32(lpFlags, 0);
+    if (lpOverlapped)
+    {
+        const HANDLE ev = crt::ld32(lpOverlapped + 16);
+        if (ev)
+            kernel32::SetEvent(app, cpu, ev);
+    }
+    return 0;
 }
 
 BOOL WSAGetOverlappedResult(WinApplication* app, x86::CPU& cpu, x86::reg32 s, x86::reg32 lpOverlapped,
                             x86::reg32 lpcbTransfer, BOOL fWait, x86::reg32 lpdwFlags)
 {
-    RC_USE(app); RC_USE(cpu); RC_USE(s); RC_USE(lpOverlapped); RC_USE(lpcbTransfer); RC_USE(fWait); RC_USE(lpdwFlags);
-    return 0;
+    RC_USE(app); RC_USE(cpu); RC_USE(s); RC_USE(lpOverlapped); RC_USE(fWait);
+    if (!virtualNet())
+        return 0;
+    if (lpcbTransfer)
+        crt::st32(lpcbTransfer, 0);
+    if (lpdwFlags)
+        crt::st32(lpdwFlags, 0);
+    return 1;
 }
 
 int gethostname(WinApplication* app, x86::CPU& cpu, LPSTR name, int namelen)

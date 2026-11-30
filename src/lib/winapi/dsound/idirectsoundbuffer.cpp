@@ -4,6 +4,7 @@
 #include <winapi/wrapper.h>
 #include <lib/audio.h>
 #include <lib/thread.h>
+#include <platform/config.h>
 #include <algorithm>
 
 
@@ -159,16 +160,38 @@ HRESULT IDirectSoundBuffer::GetCaps(WinApplication* app, x86::CPU& cpu, LPDSBCAP
     return DS_OK;
 }
 
-// Both cursors are the next byte the mixer reads; everything before it has been mixed.
+// Play cursor is the next byte the mixer reads; write cursor leads by a safety cushion on looping secondary streams
+// (as on Windows DirectSound) so brief audio-thread stalls under heavy SFX bursts do not underrun the ring buffer.
 HRESULT IDirectSoundBuffer::GetCurrentPosition(WinApplication* app, x86::CPU& cpu, LPDWORD lpdwCurrentPlayCursor, LPDWORD lpdwCurrentWriteCursor)
 {
     RC_USE(app);
     RC_USE(cpu);
-    const x86::reg32 position = buffer()->position();
+    AudioBuffer* audio = buffer();
+    const x86::reg32 position = audio->position();
     if (lpdwCurrentPlayCursor)
         *lpdwCurrentPlayCursor = position;
     if (lpdwCurrentWriteCursor)
-        *lpdwCurrentWriteCursor = position;
+    {
+        x86::reg32 writePos = position;
+        if (!audio->primary() && audio->looping() && audio->playing())
+        {
+            static pf::LazyInt s_leadMs_setting;
+            const int leadMs = std::min(std::max(s_leadMs_setting.get("audio_write_lead_ms", 60), 0), 200);
+            const x86::reg32 size = audio->bufferSize();
+            const AudioFormat& fmt = audio->format();
+            const x86::reg32 frameBytes = fmt.frameBytes();
+            if (leadMs > 0 && frameBytes && size >= frameBytes * 4)
+            {
+                const x86::reg32 leadFrames = (fmt.sampleRate * x86::reg32(leadMs)) / 1000u;
+                x86::reg32 leadBytes = leadFrames * frameBytes;
+                const x86::reg32 maxLead = (size / 4u) / frameBytes * frameBytes;
+                if (leadBytes > maxLead)
+                    leadBytes = maxLead;
+                writePos = (position + leadBytes) % size;
+            }
+        }
+        *lpdwCurrentWriteCursor = writePos;
+    }
     return DS_OK;
 }
 

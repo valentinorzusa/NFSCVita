@@ -23,6 +23,7 @@
 #include <x86.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <memory>
@@ -149,7 +150,7 @@ struct Routine
     // The build-time translation (banknative.h) whose bytes, relocated for begin and bank (expected), the routine
     // had at its last run; seen: the routine bytes of the last run that found none.
     const Translation*       native = nullptr;
-    std::vector<uint8_t>     expected;
+    std::shared_ptr<std::vector<uint8_t>> expected;
     std::vector<uint8_t>     seen;
     uint32_t                 nativeRuns = 0;    // since the last report
     uint32_t                 verifiedUs = 0;    // last full compare of the bytes against expected (perf::now)
@@ -633,6 +634,29 @@ void report()
 // Handed from resolve() to runRoutine() within one dynamic_call on the same thread.
 thread_local x86::reg32 s_resolvedAddress = 0;
 thread_local Range      s_resolvedRange = { 0, 0, 0 };
+thread_local int        s_resolvedTls = -1;
+
+// Per-thread fast hash cache of verified native bank routines (64 slots, open-addressed): fits all 26+ active
+// pursuit banks simultaneously with zero eviction, avoiding 4 MB backward RAM scans for "ABKC", s_cacheLock,
+// s_routines hashing, and 11 KB expected-vector copies inside EA's SND lock (0x00bc9a50).
+const size_t TlsCacheSize = 64;
+const size_t TlsProbeLimit = 8;
+struct TlsEntry
+{
+    x86::reg32                            address = 0;
+    Range                                 range = { 0, 0, 0 };
+    const Translation*                    native = nullptr;
+    std::shared_ptr<const std::vector<uint8_t>> expected;
+    uint32_t                              verifiedUs = 0;
+    uint32_t                              hits = 0;
+    bool                                  isSkid = false;
+};
+thread_local TlsEntry s_tls[TlsCacheSize];
+
+inline size_t tlsHash(x86::reg32 address)
+{
+    return size_t(((address >> 2) ^ (address >> 9)) & (TlsCacheSize - 1u));
+}
 
 // ---- build-time translations (tools/recompiler/bankcode.py, nfsc_bank.cpp; as in NFSUG2_VITA) ----
 
@@ -666,12 +690,12 @@ std::unordered_set<uint32_t> s_untranslated;   // content hashes of routines log
 // Run 218: the full compare on every run was ~6 % of the audio thread (memcmp), and the audio thread holds EA's SND
 // lock while it runs, which the game thread waits for. Between full compares (every FullVerifyUs per routine) only
 // the first and last QuickBytes are compared: a bank is replaced by a load, not patched in place.
-const uint32_t FullVerifyUs = 250000;
+const uint32_t FullVerifyUs = 1000000;
 const uint32_t QuickBytes = 32;
 
 // The first QuickBytes of the first span and the last QuickBytes of the last span (the instructions the
 // translation runs; bytes outside the spans may be data the routine changes).
-bool quickMatch(const Translation& t, const Routine& routine, const Range& range)
+bool quickMatch(const Translation& t, const std::vector<uint8_t>& expected, const Range& range)
 {
     if (!t.spanCount)
         return true;
@@ -680,18 +704,18 @@ bool quickMatch(const Translation& t, const Routine& routine, const Range& range
     const uint32_t a = std::min(QuickBytes, first.length);
     const uint32_t b = std::min(QuickBytes, last.length);
     const uint32_t lastAt = last.offset + last.length - b;
-    return memcmp(rc::host(range.begin + first.offset), &routine.expected[first.offset], a) == 0
-        && memcmp(rc::host(range.begin + lastAt), &routine.expected[lastAt], b) == 0;
+    return memcmp(rc::host(range.begin + first.offset), &expected[first.offset], a) == 0
+        && memcmp(rc::host(range.begin + lastAt), &expected[lastAt], b) == 0;
 }
 
 const Translation* translation(Routine& routine, const Range& range)
 {
-    if (routine.native)
+    if (routine.native && routine.expected)
     {
         const uint32_t now = pf::perf::now();
-        if (now - routine.verifiedUs < FullVerifyUs && quickMatch(*routine.native, routine, range))
+        if (now - routine.verifiedUs < FullVerifyUs && quickMatch(*routine.native, *routine.expected, range))
             return routine.native;
-        if (spansMatch(*routine.native, range.begin, routine.expected))
+        if (spansMatch(*routine.native, range.begin, *routine.expected))
         {
             routine.verifiedUs = now;
             return routine.native;
@@ -701,15 +725,17 @@ const Translation* translation(Routine& routine, const Range& range)
     const x86::reg32 size = range.end - range.begin;
     if (!routine.seen.empty() && memcmp(rc::host(range.begin), routine.seen.data(), size) == 0)
         return nullptr;
+    auto buf = std::make_shared<std::vector<uint8_t>>();
     for (uint32_t i = 0; i < g_translationCount; ++i)
     {
         const Translation& t = g_translations[i];
         if (t.length != size)
             continue;
-        relocate(t, range.begin, range.bank, routine.expected);
-        if (spansMatch(t, range.begin, routine.expected))
+        relocate(t, range.begin, range.bank, *buf);
+        if (spansMatch(t, range.begin, *buf))
         {
             routine.native = &t;
+            routine.expected = std::move(buf);
             routine.verifiedUs = pf::perf::now();
             routine.seen.clear();
             pf::logInfo("bank code: routine 0x%08x-0x%08x runs translated (%s)", unsigned(range.begin),
@@ -742,18 +768,171 @@ void runNative(win32::WinApplication* app, x86::CPU& cpu, const Translation& t, 
     }
 }
 
+void storeTls(x86::reg32 address, const Range& range, const Translation* native,
+              const std::shared_ptr<std::vector<uint8_t>>& expected, uint32_t verifiedUs)
+{
+    const size_t base = tlsHash(address);
+    size_t slot = TlsCacheSize;
+    for (size_t p = 0; p < TlsProbeLimit; ++p)
+    {
+        const size_t i = (base + p) & (TlsCacheSize - 1u);
+        if (s_tls[i].address == address)
+        {
+            slot = i;
+            break;
+        }
+        if (slot == TlsCacheSize && !s_tls[i].address)
+            slot = i;
+    }
+    if (slot == TlsCacheSize)
+        slot = base;
+    TlsEntry& e = s_tls[slot];
+    e.address = address;
+    e.range = range;
+    e.native = native;
+    e.expected = expected;
+    e.verifiedUs = verifiedUs;
+    e.hits = 0;
+    e.isSkid = native && native->name && strncmp(native->name, "skid", 4) == 0;
+}
+
 bool s_native = true;   // setting bank_native (default on)
 bool s_unlocked = true; // setting bank_unlocked (default on)
+
+// Setting skid_volume (default 0.40 = -60% amplitude / -8 dB): scales master volume of voices driven by
+// Carbon's tire skid banks (skid_big_mb.abk / skid_sml_mb.abk / skids_drift_big_mb.abk / skids_drift_med_mb.abk).
+// Hooks EA AEMS Voice::SetParam (0x0089d8dd, vtable[+0x0c], called via dynamic_call from sub_897a5c) and
+// Voice::Create (0x0089db7c, vtable[+0x00], called via dynamic_call from sub_898d9f). Both live inside NFSC.exe's
+// .text [0x00401000..0x009c1000] so the unlocked audio thread executes them lock-free.
+float              s_skidVolume = 0.40f;
+win32::MethodPtr   s_voiceSetParamGuest = nullptr;
+win32::MethodPtr   s_voiceCreateGuest = nullptr;
+thread_local int   s_skidBankDepth = 0;
+std::atomic<bool>  s_skidVolLogged{false};
+
+bool isSkidBank(const Translation& t)
+{
+    return t.name && strncmp(t.name, "skid", 4) == 0;
+}
+
+struct SkidBankScope
+{
+    bool active;
+    explicit SkidBankScope(bool isSkid) : active(isSkid)
+    {
+        if (active)
+            ++s_skidBankDepth;
+    }
+    explicit SkidBankScope(const Translation& t) : SkidBankScope(isSkidBank(t)) {}
+    ~SkidBankScope()
+    {
+        if (active)
+            --s_skidBankDepth;
+    }
+};
+
+// 0x0089d8dd: thiscall/stdcall (ecx = voice, [esp+4] = paramId, [esp+8] = value, ret 8).
+// paramId 2 is master voice volume (0..32767 -> float [voice+0x4c] * dry/wet sends).
+void skidVoiceSetParam(win32::WinApplication* app, x86::CPU& cpu)
+{
+    if (s_skidBankDepth > 0)
+    {
+        const x86::reg32 paramId = rc::ld32(cpu.esp + 4u);
+        if (paramId == 2u)
+        {
+            const int32_t raw = int32_t(rc::ld32(cpu.esp + 8u));
+            const int32_t scaled = std::max<int32_t>(0, std::min<int32_t>(0x7fff, int32_t(float(raw) * s_skidVolume + 0.5f)));
+            rc::st32(cpu.esp + 8u, x86::reg32(scaled));
+            if (raw > 0 && !s_skidVolLogged.exchange(true, std::memory_order_relaxed))
+                pf::logInfo("audio: skid_volume=%.2f active (first skid voice vol %d -> %d)",
+                            double(s_skidVolume), int(raw), int(scaled));
+        }
+    }
+    s_voiceSetParamGuest(app, cpu);
+}
+
+// 0x0089db7c: voice factory Create (ret 0x18, returns voice* in eax). Initializes master volume to s_skidVolume
+// for skid-bank voices so even voices without an explicit paramId 2 parameter are attenuated by s_skidVolume
+// (voices that DO send paramId 2 immediately overwrite [voice+0x4c] with raw * s_skidVolume without double-scaling).
+void skidVoiceCreate(win32::WinApplication* app, x86::CPU& cpu)
+{
+    s_voiceCreateGuest(app, cpu);
+    if (s_skidBankDepth > 0 && !cpu.terminate && cpu.eax && s_voiceSetParamGuest)
+    {
+        const x86::reg32 voice = cpu.eax;
+        const x86::reg32 savedEax = cpu.eax, savedEcx = cpu.ecx, savedEdx = cpu.edx;
+        const x86::reg32 savedEbx = cpu.ebx, savedEsp = cpu.esp, savedEbp = cpu.ebp;
+        const x86::reg32 savedEsi = cpu.esi, savedEdi = cpu.edi;
+        const int32_t initVol = std::max<int32_t>(0, std::min<int32_t>(0x7fff, int32_t(32767.0f * s_skidVolume + 0.5f)));
+        cpu.esp = savedEsp - 12u;
+        rc::st32(cpu.esp + 0u, 0u);
+        rc::st32(cpu.esp + 4u, 2u);
+        rc::st32(cpu.esp + 8u, x86::reg32(initVol));
+        cpu.ecx = voice;
+        s_voiceSetParamGuest(app, cpu);
+        cpu.eax = savedEax;
+        cpu.ecx = savedEcx;
+        cpu.edx = savedEdx;
+        cpu.ebx = savedEbx;
+        cpu.esp = savedEsp;
+        cpu.ebp = savedEbp;
+        cpu.esi = savedEsi;
+        cpu.edi = savedEdi;
+    }
+}
 
 // Entered like a translated function: cpu.ip is the routine, [cpu.esp] the return address.
 void runRoutine(win32::WinApplication* app, x86::CPU& cpu)
 {
+    if (s_native && s_resolvedTls >= 0 && s_resolvedAddress == cpu.ip && cpu.ip)
+    {
+        TlsEntry& e = s_tls[s_resolvedTls];
+        s_resolvedAddress = 0;
+        s_resolvedTls = -1;
+        if (e.native && e.expected && e.address == cpu.ip && e.address == e.range.begin)
+        {
+            bool ok = quickMatch(*e.native, *e.expected, e.range);
+            if (ok && ((++e.hits & 255u) == 0))
+            {
+                const uint32_t now = pf::perf::now();
+                if (now - e.verifiedUs >= FullVerifyUs)
+                {
+                    ok = spansMatch(*e.native, e.range.begin, *e.expected);
+                    if (ok)
+                        e.verifiedUs = now;
+                }
+            }
+            if (ok)
+            {
+                const bool timed = pf::perf::enabled() && s_depth == 0;
+                const uint32_t start = timed ? pf::perf::now() : 0;
+                ++s_depth;
+                {
+                    SkidBankScope skidScope(e.isSkid);
+                    runNative(app, cpu, *e.native, e.range);
+                }
+                --s_depth;
+                if (pf::perf::enabled())
+                    pf::perf::audio(pf::perf::AudioBankNative, 1);
+                if (timed)
+                {
+                    pf::perf::audio(pf::perf::AudioBankRuns, 1);
+                    pf::perf::audio(pf::perf::AudioBankUs, pf::perf::now() - start);
+                }
+                return;
+            }
+        }
+        e.address = 0;
+        e.native = nullptr;
+        e.expected.reset();
+    }
     Range range;
     if (s_resolvedAddress == cpu.ip && cpu.ip)
         range = s_resolvedRange;
     else if (!findRoutine(cpu.ip, range))
         unsupported(cpu.ip, "no loaded bank routine");
     s_resolvedAddress = 0;
+    s_resolvedTls = -1;
     std::unique_lock<std::mutex> cacheGuard(s_cacheLock);
     if (++s_runs == 1)
         pf::logInfo("bank code: first routine 0x%08x-0x%08x in the bank at 0x%08x (%u translations, bank_native %s)",
@@ -775,10 +954,14 @@ void runRoutine(win32::WinApplication* app, x86::CPU& cpu)
     const Translation* native = cached && s_native && cpu.ip == range.begin ? translation(*cached, range) : nullptr;
     if (native)
     {
+        storeTls(cpu.ip, range, native, cached->expected, cached->verifiedUs);
         ++cached->running;
         cacheGuard.unlock();
         ++s_depth;
-        runNative(app, cpu, *native, range);
+        {
+            SkidBankScope skidScope(*native);
+            runNative(app, cpu, *native, range);
+        }
         --s_depth;
         cacheGuard.lock();
         --cached->running;
@@ -841,11 +1024,28 @@ void runRoutine(win32::WinApplication* app, x86::CPU& cpu)
 
 win32::MethodPtr resolve(x86::reg32 address)
 {
+    if (address)
+    {
+        const size_t base = tlsHash(address);
+        for (size_t p = 0; p < TlsProbeLimit; ++p)
+        {
+            const size_t i = (base + p) & (TlsCacheSize - 1u);
+            const TlsEntry& e = s_tls[i];
+            if (e.address == address && rc::ld32(e.range.bank) == BankMagic)
+            {
+                s_resolvedAddress = address;
+                s_resolvedRange = e.range;
+                s_resolvedTls = int(i);
+                return &runRoutine;
+            }
+        }
+    }
     Range range;
     if (!findRoutine(address, range))
         return nullptr;
     s_resolvedAddress = address;
     s_resolvedRange = range;
+    s_resolvedTls = -1;
     return &runRoutine;
 }
 
@@ -858,6 +1058,19 @@ void install(win32::WinApplication& app)
     g_bankApp = &app;
     s_native = pf::Config::getBool("bank_native", true);
     s_unlocked = pf::Config::getBool("bank_unlocked", true);
+    s_skidVolume = std::max(0.0f, std::min(1.0f, float(atof(pf::Config::getString("skid_volume", "0.40")))));
+    if (s_skidVolume < 0.999f)
+    {
+        s_voiceSetParamGuest = app.replaceMethod(0x0089d8ddu, &skidVoiceSetParam);
+        s_voiceCreateGuest = app.replaceMethod(0x0089db7cu, &skidVoiceCreate);
+        if (s_voiceSetParamGuest && s_voiceCreateGuest)
+            pf::logInfo("audio: skid_volume=%.2f (skid bank voices scaled via 0x0089d8dd / 0x0089db7c)",
+                        double(s_skidVolume));
+        else
+            pf::logError("audio: skid_volume hooks failed (setParam=%p create=%p)",
+                         reinterpret_cast<const void*>(s_voiceSetParamGuest),
+                         reinterpret_cast<const void*>(s_voiceCreateGuest));
+    }
     win32::setForeignCodeResolver(&resolve);
     if (s_unlocked)
         app.setLockFreeMethod(&runRoutine);

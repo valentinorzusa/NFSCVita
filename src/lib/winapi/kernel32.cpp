@@ -425,18 +425,25 @@ BOOL DuplicateHandle(WinApplication* app, x86::CPU& cpu,
 static void critSecHeld(x86::reg32 section, uint32_t owner, uint32_t us);
 
 // Setting sampler_mark_section (guest address, hex): while a thread holds that critical section, the sampler's mark
-// is the thread's id (tools/samples.py --mark ID counts only those samples).
+// is the thread's id (tools/samples.py --mark ID counts only those samples). Constant-initialized to avoid a C++11
+// static-guard memory barrier on every Enter/LeaveCriticalSection.
 static x86::reg32 critSecMarked()
 {
-    static const x86::reg32 s_section =
-        x86::reg32(strtoul(pf::Config::getString("sampler_mark_section", "0"), nullptr, 16));
+    static bool s_ready = false;
+    static x86::reg32 s_section = 0;
+    if (__builtin_expect(!s_ready, 0))
+    {
+        s_section = x86::reg32(strtoul(pf::Config::getString("sampler_mark_section", "0"), nullptr, 16));
+        s_ready = true;
+    }
     return s_section;
 }
 
 static bool isMarkedSection(LPCRITICAL_SECTION section)
 {
     const x86::reg32 marked = critSecMarked();
-    return marked && x86::reg32(reinterpret_cast<uintptr_t>(section) - uintptr_t(g_guestBase)) == marked;
+    return __builtin_expect(marked != 0, 0)
+        && x86::reg32(reinterpret_cast<uintptr_t>(section) - uintptr_t(g_guestBase)) == marked;
 }
 
 void critSecEntered(WinApplication* app, const x86::CPU& cpu, LPCRITICAL_SECTION section)
@@ -445,9 +452,9 @@ void critSecEntered(WinApplication* app, const x86::CPU& cpu, LPCRITICAL_SECTION
     if (fields[2]++ == 0)
     {
         fields[3] = threadField(app, cpu, teb::ThreadId);
-        if (isMarkedSection(section))
+        if (__builtin_expect(isMarkedSection(section), 0))
             pf::sampler::mark(fields[3]);
-        fields[5] = pf::perf::timed() ? (pf::perf::now() | 1u) : 0;
+        fields[5] = __builtin_expect(pf::perf::timed(), 0) ? (pf::perf::now() | 1u) : 0;
     }
 }
 
@@ -456,13 +463,16 @@ static void critSecLeaving(LPCRITICAL_SECTION section)
     uint32_t* fields = reinterpret_cast<uint32_t*>(section);
     if (fields[2] && --fields[2] == 0)
     {
-        const int32_t held = int32_t(pf::perf::now() - fields[5]);
-        if (fields[5] && pf::perf::timed() && held >= 0)
-            critSecHeld(x86::reg32(reinterpret_cast<uintptr_t>(section) - uintptr_t(g_guestBase)), fields[3],
-                        uint32_t(held));
+        if (__builtin_expect(fields[5] != 0 && pf::perf::timed(), 0))
+        {
+            const int32_t held = int32_t(pf::perf::now() - fields[5]);
+            if (held >= 0)
+                critSecHeld(x86::reg32(reinterpret_cast<uintptr_t>(section) - uintptr_t(g_guestBase)), fields[3],
+                            uint32_t(held));
+        }
         fields[3] = 0;
         fields[5] = 0;
-        if (isMarkedSection(section))
+        if (__builtin_expect(isMarkedSection(section), 0))
             pf::sampler::mark(0);
     }
 }

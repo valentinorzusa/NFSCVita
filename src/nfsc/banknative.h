@@ -6,9 +6,11 @@
 // the same loads and stores in the same order, registers and flags in cpu at every call and at the return.
 
 #include <cpu.h>
+#include <fpu.h>
 #include <recomp.h>
 #include <x86.h>
 
+#include <climits>
 #include <cstdint>
 #include <vector>
 
@@ -108,6 +110,24 @@ struct LazyFlags
         return r;
     }
 
+    inline bool isLess(const x86::CPU& cpu) const
+    {
+        if (kind == Sub)
+            return x86::sreg32(a) < x86::sreg32(b);
+        if (kind == Add)
+            return (int64_t(x86::sreg32(a)) + int64_t(x86::sreg32(b))) < 0;
+        return cpu.flags.sf != cpu.flags.of;
+    }
+
+    inline bool isGreater(const x86::CPU& cpu) const
+    {
+        if (kind == Sub)
+            return x86::sreg32(a) > x86::sreg32(b);
+        if (kind == Add)
+            return (int64_t(x86::sreg32(a)) + int64_t(x86::sreg32(b))) > 0;
+        return cpu.flags.sf == cpu.flags.of && !cpu.flags.zf;
+    }
+
     void materialize(x86::CPU& cpu)
     {
         if (kind == None)
@@ -141,6 +161,79 @@ inline void storeState(x86::CPU& cpu, LazyFlags& flags, reg32 eax, reg32 ecx, re
     cpu.esi = esi;
     cpu.edi = edi;
     flags.materialize(cpu);
+}
+
+// Inline native equivalents of the hottest pure EA bank library helpers (~83% of all bank call sites).
+inline reg32 bank_898423(reg32 p)
+{
+    const double prod = double(int32_t(rc::ld32(p + 8u))) * double(int32_t(rc::ld32(p + 4u))) * double(rc::ldf32(p));
+    return reg32(x86::fistInteger<x86::sreg32>(double(float(prod))));
+}
+
+inline reg32 bank_89869f(reg32 p)
+{
+    const int32_t d = int32_t(rc::ld32(p + 4u) - rc::ld32(p + 8u));
+    const int32_t m = int32_t(rc::ld32(p));
+    return reg32(d < m ? m : d);
+}
+
+inline reg32 bank_89832d(reg32 p)
+{
+    const int32_t idx = int32_t(rc::ld32(p + 4u));
+    return (idx > 0 && idx <= int32_t(rc::ld8(p))) ? rc::ld32(p + reg32(idx) * 4u + 4u) : 0u;
+}
+
+inline reg32 bank_898675(reg32 p)
+{
+    uint32_t sum = rc::ld32(p + 8u);
+    const uint32_t count = rc::ld8(p);
+    for (uint32_t i = 1; i < count; ++i)
+        sum += rc::ld32(p + 8u + i * 4u);
+    const int32_t cap = int32_t(rc::ld32(p + 4u));
+    return reg32(int32_t(sum) > cap ? cap : int32_t(sum));
+}
+
+inline reg32 bank_898487(reg32 p)
+{
+    const int32_t d = int32_t(rc::ld32(p + 4u));
+    if (!d)
+        return 0u;
+    const int32_t n = int32_t(rc::ld32(p));
+    return (n == INT32_MIN && d == -1) ? reg32(INT32_MIN) : reg32(n / d);
+}
+
+inline reg32 bank_898090(reg32 p)
+{
+    const uint32_t count = rc::ld8(p);
+    for (uint32_t i = 0; i < count; ++i)
+        if (rc::ld32(p + 4u + i * 4u) != 0)
+            return 1u;
+    return 0u;
+}
+
+inline reg32 bank_898440(reg32 p)
+{
+    uint32_t sum = rc::ld32(p + 4u);
+    const uint32_t count = rc::ld8(p);
+    for (uint32_t i = 1; i < count; ++i)
+        sum += rc::ld32(p + 4u + i * 4u);
+    return sum;
+}
+
+inline reg32 bank_89849f(reg32 p)
+{
+    const int32_t d = int32_t(rc::ld32(p + 4u));
+    if (!d)
+        return 0u;
+    const int32_t n = int32_t(rc::ld32(p));
+    return (n == INT32_MIN && d == -1) ? 0u : reg32(n % d);
+}
+
+inline reg32 bank_8986b5(reg32 p)
+{
+    const int32_t prod = int32_t(rc::ld32(p + 8u) * rc::ld32(p + 4u));
+    const int32_t cap = int32_t(rc::ld32(p));
+    return reg32(prod > cap ? cap : prod);
 }
 
 // Logs what the bank code at ip does that is not run and traps.

@@ -115,6 +115,19 @@ const UniformField s_ccarVertex[] = {
     FIELD(CCarVertexConstants, clampAndScales, "uClampAndScales"),
     FIELD(CCarVertexConstants, flakes, "uFlakes"),
 };
+const UniformField s_ccarReflectVertex[] = {
+    FIELD(CCarReflectVertexConstants, wvp, "uWvp"),
+    FIELD(CCarReflectVertexConstants, harmonic, "uHarmonic"),
+    FIELD(CCarReflectVertexConstants, localEyePos, "uLocalEyePos"),
+    FIELD(CCarReflectVertexConstants, diffuseMin, "uDiffuseMin"),
+    FIELD(CCarReflectVertexConstants, diffuseRange, "uDiffuseRange"),
+    FIELD(CCarReflectVertexConstants, powers, "uPowers"),
+    FIELD(CCarReflectVertexConstants, clampAndScales, "uClampAndScales"),
+    FIELD(CCarReflectVertexConstants, flakes, "uFlakes"),
+    FIELD(CCarReflectVertexConstants, worldView, "uWorldView"),
+    FIELD(CCarReflectVertexConstants, envmapMin, "uEnvmapMin"),
+    FIELD(CCarReflectVertexConstants, envmapRange, "uEnvmapRange"),
+};
 const UniformField s_ccarFragment[] = {
     FIELD(CCarFragmentConstants, alphaTest, "uAlphaTest"),
     FIELD(CCarFragmentConstants, vinylScales, "uVinylScales"),
@@ -174,6 +187,7 @@ const VertexProgramInfo s_vertexPrograms[VpCount] = {
     { "csky_v", FLOATS(CSkyVertexConstants), COUNT(s_cskyVertex), s_cskyVertex },
     { "cucap_v", FLOATS(CUcapVertexConstants), COUNT(s_cucapVertex), s_cucapVertex },
     { "cworldhl_v", FLOATS(CWorldHeadlightVertexConstants), COUNT(s_cworldHeadlightVertex), s_cworldHeadlightVertex },
+    { "ccar_reflect_v", FLOATS(CCarReflectVertexConstants), COUNT(s_ccarReflectVertex), s_ccarReflectVertex },
 };
 
 const FragmentProgramInfo s_fragmentPrograms[FpCount] = {
@@ -206,6 +220,8 @@ const FragmentProgramInfo s_fragmentPrograms[FpCount] = {
     { "csky_f", FLOATS(CSkyFragmentConstants), COUNT(s_cskyFragment), s_cskyFragment, 2, 0 },
     { "cworldhl_f", FLOATS(CWorldHeadlightFragmentConstants), COUNT(s_cworldHeadlightFragment),
       s_cworldHeadlightFragment, 3, 0 },
+    { "ccar_reflect_f", FLOATS(CCarFragmentConstants), COUNT(s_ccarFragment), s_ccarFragment, 2, 0 },
+    { "filter4_sq_f", FLOATS(FilterFragmentConstants), COUNT(s_filterFragment), s_filterFragment, 4, 0 },
 };
 
 const char* const s_inputNames[UsageCount] = {

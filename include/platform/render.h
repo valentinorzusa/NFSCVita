@@ -38,6 +38,7 @@ struct TextureDesc
     bool        target;     // render target: one level, rendered to by scenes
     uint16_t    width, height;
     bool        linear = false; // streamed: one uncompressed level in linear rows, rewritten by the CPU (movie frames)
+    bool        allowPhycont = false; // OOM rescue only: allow a dedicated single-allocation phycont chunk
 };
 
 struct TextureStorage : Resource
@@ -89,6 +90,7 @@ enum VertexProgram : uint8_t
     VpCSky,                     // Carbon sky, technique 0 (csky_v.cg)
     VpCUcap,                    // Carbon UCAP faces (cucap_v.cg), with world_f
     VpCWorldHeadlight,          // Carbon world family with the player's headlight (cworldhl_v.cg)
+    VpCCarReflect,              // Carbon car with fused single-pass cube reflection (ccar_v.cg REFLECT=1)
     VpCount
 };
 
@@ -116,6 +118,8 @@ enum FragmentProgram : uint8_t
     FpCParticle,                // Carbon particles and flares (cparticle_f.cg)
     FpCSky,                     // Carbon sky, technique 0 (csky_f.cg)
     FpCWorldHeadlight,          // Carbon world family with the player's headlight (cworldhl_f.cg)
+    FpCCarReflect,              // Carbon car with fused single-pass cube reflection (ccar_f.cg REFLECT=1)
+    FpFilter4Sq,                // 4-tap filter squared in-shader (single-draw bloom bright-pass)
     FpCount
 };
 
@@ -265,6 +269,21 @@ struct CCarVertexConstants
     float powers[4];
     float clampAndScales[4];
     float flakes[4];            // cvFlakes
+};
+
+struct CCarReflectVertexConstants
+{
+    float wvp[16];
+    float harmonic[40];
+    float localEyePos[4];
+    float diffuseMin[4];
+    float diffuseRange[4];
+    float powers[4];
+    float clampAndScales[4];
+    float flakes[4];
+    float worldView[16];
+    float envmapMin[4];         // pre-scaled by car_reflect_scale
+    float envmapRange[4];       // pre-scaled by car_reflect_scale
 };
 
 struct CUcapVertexConstants
@@ -469,7 +488,8 @@ struct DrawState
     uint8_t                 depthFunc;
     uint8_t                 cullMode;
     uint8_t                 factorOutput;   // FactorOutput; FactorNone with the alpha test
-    uint8_t                 pad[2];
+    uint8_t                 depthBias;      // non-zero: slight negative Z bias for coplanar overlays (car reflections)
+    uint8_t                 pad;
 };
 
 struct Viewport

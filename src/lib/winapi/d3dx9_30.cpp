@@ -86,6 +86,21 @@ Ptr D3DXMatrixTranspose(WinApplication* app, x86::CPU& cpu, Ptr out, Ptr m)
 {
     RC_USE(app);
     RC_USE(cpu);
+#ifdef __ARM_NEON
+    const float* s = reinterpret_cast<const float*>(ptr(m));
+    float* d = reinterpret_cast<float*>(ptr(out));
+    const float32x4_t r0 = vld1q_f32(s + 0);
+    const float32x4_t r1 = vld1q_f32(s + 4);
+    const float32x4_t r2 = vld1q_f32(s + 8);
+    const float32x4_t r3 = vld1q_f32(s + 12);
+    const float32x4x2_t t0 = vtrnq_f32(r0, r1);
+    const float32x4x2_t t1 = vtrnq_f32(r2, r3);
+    vst1q_f32(d + 0,  vcombine_f32(vget_low_f32(t0.val[0]),  vget_low_f32(t1.val[0])));
+    vst1q_f32(d + 4,  vcombine_f32(vget_low_f32(t0.val[1]),  vget_low_f32(t1.val[1])));
+    vst1q_f32(d + 8,  vcombine_f32(vget_high_f32(t0.val[0]), vget_high_f32(t1.val[0])));
+    vst1q_f32(d + 12, vcombine_f32(vget_high_f32(t0.val[1]), vget_high_f32(t1.val[1])));
+    return out;
+#endif
     float in[16], r[16];
     load(m, in, 16);
     for (int i = 0; i < 4; ++i)
