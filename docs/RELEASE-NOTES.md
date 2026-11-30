@@ -1,6 +1,6 @@
 # Release notes
 
-## Custom Fork (based on Swisha33/NFSCVita v0.1.8) — Full Playthrough Verified
+## v1.0.0 (based on Swisha33/NFSCVita v0.1.8) — Full Playthrough Verified
 
 Play-tested for **3+ hours on real PS Vita hardware with the full game completed**. Summarizes all fixes, optimizations, and features added on top of upstream `Swisha33/NFSCVita` v0.1.8 (`509faef`).
 
