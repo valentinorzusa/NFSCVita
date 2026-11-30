@@ -1,5 +1,36 @@
 # Release notes
 
+## Custom Fork (based on Swisha33/NFSCVita v0.1.8) — Full Playthrough Verified
+
+Play-tested for **3+ hours on real PS Vita hardware with the full game completed**. Summarizes all fixes, optimizations, and features added on top of upstream `Swisha33/NFSCVita` v0.1.8 (`509faef`).
+
+### Fixed
+- **Garage `FeCarSelect` GPU OOM crash** (`gxm_render.cpp/.h`, `gxm_device.cpp`, `d3d9_resources.cpp`): `FrameRenderer::release()` now fences freed buffers with their actual `lastUse` instead of `m_lastIndex + 1` so `Buffer::releaseIdleRings()` and `drainPending()` reclaim idle GPU buffers immediately, and `GpuHeap::addChunk()` adds an emergency shared 1 MB `phycont` fallback chunk (plus exact-size dedicated `phycont` chunks for >1 MB vinyl/composite textures) when CDRAM and `USER_MAIN` run tight.
+- **Mode-transition `SCE_GXM_ERROR_OUT_OF_MEMORY` (`0x805b0002`)** (`gxm_render.cpp`, `d3d9_device.cpp`, `gxm_device.cpp`): reserves 6 MB of `USER_MAIN` for `sceGxmCreateRenderTarget`, `FramePool`, and `SceGxmShaderPatcher` (e.g., Challenge Series → Race Wars); halves render-target dimensions on OOM instead of returning null; allocates the 2D front buffer lazily (freeing 3 MB CDRAM + 1.5 MB host heap permanently); caps dynamic buffer rings at 256 KB; and switches texture cache reclaim to selective 4 MB LRU eviction.
+- **8-car pursuit Lua `AwardPoints` crash** (`src/nfsc/main.cpp`): guards `0x006565b0` and `0x0065c000` against null, despawned, or non-racer handles (e.g., police vehicles during 8-car pursuit races), preventing negative-index corruption before `GRaceStatus` and `dynamic_call(0)` traps.
+- **Non-UTC timezone 13,000 Hz timer spin** (`src/lib/winapi/nfsc_imports.cpp`): `GetSystemTime` now returns UTC wall-clock time matching `GetSystemTimeAsFileTime`, stopping EA's timer thread (`0x0088cc9c`) from spinning in negative/non-UTC timezones.
+- **Low-preset black cubemap / missing car reflections** (`src/nfsc/frame_natives.cpp`): eliminated phase collision between `envmap_interval` and Carbon's Low-detail cubemap scheduler (`1 face/frame`) and balanced Medium-detail face updates.
+- **Missing buildings, cranes, and upper structures** (`src/nfsc/native_math.cpp`, `src/nfsc/render_natives.cpp`, `src/nfsc/main.cpp`): added radius-aware `scenery_scale`, `missing_lod_min_size=24` rescue for large models lacking low-detail LODs, and independent `world_detail` override.
+- **30 Hz hypercar RPM overshoot** (`src/nfsc/main.cpp`): scales `EngineRacer` clutch/engaged RPM sync gain (`0x00a63884`) when running reduced `sim_hz`.
+- **Map streaming & loading stalls** (`src/nfsc/load_trace.cpp`, `src/lib/file.cpp`): lowered loader pump idle wait from 100 ms to 16 ms, added multi-pass `fast_car_load`, eliminated 45 ms inter-frame `TrackStreamer` bubbles (`fast_track_stream`, 3–5× faster loading/busted cutscenes), and pinned `.bun` world/track file descriptors open under heavy audio handle load.
+
+### Faster
+- **Native ARM/NEON render & visibility pipeline** (`src/nfsc/render_natives.cpp`, `src/nfsc/native_math.cpp`, `src/lib/winapi/d3d9_state.cpp`): native `Effect::SetTransforms` (`0x0071e660`), `MeshFlush` (`0x00727230`, #1 CPU hotspot), `SceneryBVH::Walk` (`0x0079fdb0`), single-precision Arvo box transform, and NEON 4×4 matrix math.
+- **NEON 4×4 Morton-tiled texture swizzle/unswizzle** (`src/platform/texture.cpp`): strictly sequential 64/128/256-byte NEON bursts against uncached CDRAM.
+- **D3DX9 Effect fast paths & lock overhead removal** (`src/lib/winapi/d3dx9_fx.cpp`, `d3d9.cpp`, `kernel32.cpp`): per-parameter revision tracking, WVP-only fast path, `.rdata` name lookup cache, and barrier-free critical-section profiling.
+- **ARM/NEON audio kernels & TLS bank cache** (`src/nfsc/audio_kernels.cpp`, `src/nfsc/audio_thread.cpp`, `src/nfsc/bankcode.cpp`): native NEON EA XAS v1 4-bit ADPCM decoder (`0x8AB884`), spline-to-int16 (`0x00537310`), float clamp (`0x008b074c`), 4-wide NEON resampler, and 64-slot per-thread TLS bank cache eliminating 4 MB backward RAM scans inside EA's SND lock.
+- **Unused road-reflection pass disabled** (`src/nfsc/main.cpp`): `road_reflections=off` by default saves hundreds of wasted draw calls per frame on Medium/High presets.
+
+### New
+- **Single-pass fused car reflections & Carbon bloom** (`shaders/gxp/ccar_reflect_*.gxp`, `shaders/gxp/filter4_sq_f.gxp`, `d3d9_device.cpp`, `d3d9_record.cpp`): single-pass car reflections with glass alpha masking, 2-pass 64×64 bloom (`carbon_bloom`, `bloom_scale`), and accurate 1× Carbon alpha math.
+- **Hardware `SceAvPlayer` H.264/AAC cutscenes** (`src/nfsc/movies.cpp`, `src/lib/file.cpp`, `tools/convert_movies.py`): zero-copy `YUV420P2` GPU movie playback at 60 Hz cadence, 6-channel EA ADPCM → stereo AAC transcoding script, and `.vp6`→`.mp4` file-existence transparency.
+- **Native PS Vita button prompts & cursor hiding** (`src/nfsc/prompts.cpp`): 4× supersampled PlayStation Vita icons (`A8R8G8B8` & `DXT3`, all mips) + `hide_cursor=on`.
+- **PS2 control layout, digital gas & front touch triggers** (`src/nfsc/pad.cpp`, `src/nfsc/native_math.cpp`, `src/lib/controls.cpp`): `ps2_layout=on`, `digital_gas=on`, and optional `front_touch_triggers`.
+- **Vita speaker EQ, audio boost, skid balance & DirectSound cushion** (`src/lib/audio.cpp`, `src/nfsc/bankcode.cpp`, `idirectsoundbuffer.cpp`): 4-stage NEON biquad speaker EQ, `audio_boost=4.5`, `skid_volume=0.40`, and 60 ms `audio_write_lead_ms` ring cushion.
+- **100% Offline EA Nation + AI Bots** (`src/nfsc/online.cpp`, `src/nfsc/online_server.cpp`, `src/lib/winapi/ws2_32.cpp`, `tools/recompiler/generate.py`): embedded FESL 2.9 / Theater / Messenger / Stats loopback server enabling all Online modes, Leaderboards, XP Level 1–50, and Online Reward Cards offline against Carbon's native `OnlineLocalAI` bots.
+
+---
+
 ## v0.1.8 (pre-release)
 
 Crash fixes from your reports, and faster again. Install the new `NFSCVita.vpk` over the old one; your game files
