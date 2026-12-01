@@ -13,6 +13,8 @@ This repository is a custom fork built on top of [Swisha33/NFSCVita](https://git
 
 **No game files are included.** You must supply your own legal copy of *Need for Speed Carbon* for PC (v1.4). Neither the repository nor any build ships original game executables, assets, or generated game C++.
 
+![PS Vita Controls Layout](assets/controls_layout.png)
+
 ## Table of Contents
 
 - [Background](#background)
@@ -107,9 +109,7 @@ offline_online=on
 
 ### Controls
 
-![PS Vita Controls Layout](assets/controls_layout.png)
-
-Two built-in layouts are available (`ug2_layout=on` by default, or `ps2_layout=on` for a classic PlayStation 2 layout). Custom remaps made on the in-game **Controls** screen are saved with your profile. See [docs/CONTROLS.md](docs/CONTROLS.md) for the complete reference including rear/front touch quadrants.
+Two built-in layouts are available (`ug2_layout=on` by default, or `ps2_layout=on` for the PS2 Classic layout shown at the top). Custom remaps made on the in-game **Controls** screen are saved with your profile. See [docs/CONTROLS.md](docs/CONTROLS.md) for the complete reference including rear/front touch quadrants.
 
 #### Driving
 
