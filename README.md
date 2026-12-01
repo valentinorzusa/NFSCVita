@@ -107,7 +107,9 @@ offline_online=on
 
 ### Controls
 
-Two built-in layouts are available (`ug2_layout=on` by default, or `ps2_layout=on` for a classic PlayStation 2 layout). Custom remaps made on the in-game **Controls** screen are saved with your profile.
+![PS Vita Controls Layout](assets/controls_layout.png)
+
+Two built-in layouts are available (`ug2_layout=on` by default, or `ps2_layout=on` for a classic PlayStation 2 layout). Custom remaps made on the in-game **Controls** screen are saved with your profile. See [docs/CONTROLS.md](docs/CONTROLS.md) for the complete reference including rear/front touch quadrants.
 
 #### Driving
 
