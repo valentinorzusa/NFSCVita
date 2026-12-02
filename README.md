@@ -13,6 +13,9 @@ This repository is a custom fork built on top of [Swisha33/NFSCVita](https://git
 
 **No game files are included.** You must supply your own legal copy of *Need for Speed Carbon* for PC (v1.4). Neither the repository nor any build ships original game executables, assets, or generated game C++.
 
+> [!NOTE]
+> **PS2 Version (WIP):** There is also an experimental PS2-to-PS Vita static recompilation port of *Need for Speed Carbon* (`SLUS_214.94`) at [valentinorzusa/NFSCVita-PS2](https://github.com/valentinorzusa/NFSCVita-PS2). It is currently a work in progress and runs extremely slowly — use this PC v1.4 port for playable gameplay.
+
 ![PS Vita Controls Layout](assets/controls_layout.png)
 
 ## Table of Contents
