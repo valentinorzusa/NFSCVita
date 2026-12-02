@@ -17,6 +17,7 @@ This repository is a custom fork built on top of [Swisha33/NFSCVita](https://git
 
 ## Table of Contents
 
+- [Screenshots](#screenshots)
 - [Background](#background)
 - [Install](#install)
 - [Usage](#usage)
@@ -27,6 +28,18 @@ This repository is a custom fork built on top of [Swisha33/NFSCVita](https://git
 - [Credits](#credits)
 - [Contributing](#contributing)
 - [License](#license)
+
+## Screenshots
+
+All screenshots below were captured natively (`960×544`) on real PlayStation Vita hardware.
+
+| | |
+|---|---|
+| ![8-Car Race War in Downtown](assets/screenshots/race_war_city.png)<br><sub>8-Car Race War in Fortuna / Downtown (293 km/h)</sub> | ![Safe House Car Select with PS Vita Prompts](assets/screenshots/garage_car_select.png)<br><sub>Safe House Car Select with native PS Vita button prompts</sub> |
+| ![Police Pursuit](assets/screenshots/police_pursuit.png)<br><sub>Police Pursuit (9 units, Cost to State, 250 km/h)</sub> | ![Crew Wingman 8-Car Race](assets/screenshots/race_war_wingman.png)<br><sub>8-Car Race War with Crew Wingman</sub> |
+| ![Tunnel Pursuit](assets/screenshots/tunnel_pursuit.png)<br><sub>Highway Tunnel Police Chase</sub> | ![Car Customization Paint Shop](assets/screenshots/garage_paint.png)<br><sub>Safe House Paint Shop with floor reflections</sub> |
+| ![Downtown Circuit](assets/screenshots/muscle_downtown.png)<br><sub>Downtown Circuit with custom vinyls & Carbon bloom</sub> | ![Highway Free Roam](assets/screenshots/highway_free_roam.png)<br><sub>High-speed Free Roam on the highway (357 km/h)</sub> |
+| ![Final Boss Canyon Duel vs Darius](assets/screenshots/canyon_duel_darius.png)<br><sub>Final Boss Canyon Duel vs Darius</sub> | ![Career Completed Credits](assets/screenshots/career_credits.png)<br><sub>Full Career completed on real PS Vita hardware</sub> |
 
 ## Background
 
