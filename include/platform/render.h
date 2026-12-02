@@ -120,6 +120,7 @@ enum FragmentProgram : uint8_t
     FpCWorldHeadlight,          // Carbon world family with the player's headlight (cworldhl_f.cg)
     FpCCarReflect,              // Carbon car with fused single-pass cube reflection (ccar_f.cg REFLECT=1)
     FpFilter4Sq,                // 4-tap filter squared in-shader (single-draw bloom bright-pass)
+    FpCPip,                     // Carbon picture-in-picture (cpip_f.cg): scene RGB, PIP_MASK alpha
     FpCount
 };
 

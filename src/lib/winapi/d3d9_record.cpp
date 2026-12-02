@@ -392,6 +392,7 @@ bool Resolver::fillState(render::Frame& f, const DrawRecord& record, render::Dra
             alphaEnabled = b.alphaTest;
             alphaRef = b.alphaRef;
         }
+        // The pip composite blends with the mask's alpha (cpip_f): the effect's SRCALPHA / INVSRCALPHA states apply.
         source = 1u + effect.own + (uint32_t(effect.pass) << 16) + (uint32_t(effect.pad[1]) << 24);
         if (source != m_lastEffect)
             ++m_effectVersion;

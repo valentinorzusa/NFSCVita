@@ -14,6 +14,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <recomp.h>
 
 namespace win32 { namespace d3d9
 {
@@ -49,15 +50,31 @@ const D3DMATRIX s_identity = { { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 
 // debug_frame_dump=on (development): one frame in 150, 40 frames in all, is written to the log call by call.
 std::atomic<bool> s_dumping{false};
 
+// The picture-in-picture dump budget: three frames, whether the flag is caught at the frame's start or mid-frame.
+bool pipDumpTake()
+{
+    static uint32_t dumped = 0;
+    if (dumped >= 3)
+        return false;
+    ++dumped;
+    return true;
+}
+
 bool dumpThisFrame(uint32_t index)
 {
     static pf::LazyBool on_setting;
     const bool on = on_setting.get("debug_frame_dump", false);
+    if (!on)
+        return false;
+    // The boss-race picture-in-picture ([0xb4b31c] set while its quad is drawn): three frames of its own, so the dump
+    // shows the 256x256 target's scene draws and the composite's texture stages whatever the frame index.
+    if (rc::ld8(0xb4b31cu) != 0)
+        return pipDumpTake();
     static uint32_t dumped = 0;
     // A few frames after the start-up and loading frames (boot_race reaches the race at ~frame 300).
     static pf::LazyInt from_setting;
     const int from = from_setting.get("debug_frame_dump_from", 450);
-    if (!on || dumped >= 3 || index < uint32_t(from) || index % 150 != 1)
+    if (dumped >= 3 || index < uint32_t(from) || index % 150 != 1)
         return false;
     ++dumped;
     return true;
@@ -363,6 +380,18 @@ static void runPresentHook(WinApplication* app, x86::CPU& cpu)
 {
     if (s_presentHook)
         s_presentHook(app, cpu);
+}
+
+static OomReclaimHook s_oomReclaimHook = nullptr;
+
+void setOomReclaimHook(OomReclaimHook hook)
+{
+    s_oomReclaimHook = hook;
+}
+
+static bool runOomReclaimHook(WinApplication* app, x86::CPU& cpu)
+{
+    return s_oomReclaimHook && !onQueueThread() ? s_oomReclaimHook(app, cpu) : false;
 }
 
 }
@@ -750,6 +779,24 @@ HRESULT Device::draw(WinApplication* app, x86::CPU& cpu, DWORD type, UINT primit
                     (unsigned long)ss[D3DSAMP_MIPFILTER], texture ? unsigned(texture->desc().levels) : 0u);
         if (g_fxPassName)
             pf::logInfo("dump:   in pass of %s technique %s", g_fxPassName, g_fxPassTechnique);
+        for (uint32_t i = 1; i < 4; ++i)
+        {
+            const Object* ot = m_state.textures[i];
+            const Texture* tx = ot && ot->kind() == KindTexture ? static_cast<const Texture*>(ot) : nullptr;
+            if (tx)
+                pf::logInfo("dump:   stage %u texture %ux%u levels %u", i, unsigned(tx->desc().width),
+                            unsigned(tx->desc().height), unsigned(tx->desc().levels));
+        }
+        // The picture-in-picture composite: its quad positions are clip space, so the stand-in only lands it right if
+        // the fixed-function transforms are identity (or the screen family is used).
+        if (g_fxPassName && std::strcmp(g_fxPassName, "IDI_RVMPIP_FX") == 0)
+            for (int t = TransformWorld; t <= TransformProjection; ++t)
+            {
+                const float* m = m_state.transforms[t].m;
+                pf::logInfo("dump:   rvm transform %d: %.3f %.3f %.3f %.3f / %.3f %.3f %.3f %.3f / %.3f %.3f %.3f "
+                            "%.3f / %.3f %.3f %.3f %.3f", t, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8],
+                            m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
+            }
         if (m_effectPass)
             m_effectPass->dump(vertices, layout);
     }
@@ -1114,6 +1161,7 @@ HRESULT Device::CreateTexture(WinApplication* app, x86::CPU& cpu, UINT width, UI
     if (!t->valid())
     {
         delete t;
+        bridge::runOomReclaimHook(app, cpu);
         Buffer::releaseIdleRings();
         gpu().drainPending();
         t = new Texture(this, desc, format, usage, pool);
@@ -1184,6 +1232,7 @@ HRESULT Device::CreateCubeTexture(WinApplication* app, x86::CPU& cpu, UINT edge,
     if (!t->valid())
     {
         delete t;
+        bridge::runOomReclaimHook(app, cpu);
         Buffer::releaseIdleRings();
         gpu().drainPending();
         t = new Texture(this, desc, format, usage, pool);
@@ -1223,8 +1272,14 @@ HRESULT Device::CreateVertexBuffer(WinApplication* app, x86::CPU& cpu, UINT leng
     if (!b->valid())
     {
         delete b;
+        bridge::runOomReclaimHook(app, cpu);
         Buffer::releaseIdleRings();
         gpu().drainPending();
+        b = new Buffer(this, KindVertexBuffer, length, usage, pool, fvf, false);
+    }
+    if (!b->valid())
+    {
+        delete b;
         b = new Buffer(this, KindVertexBuffer, length, usage, pool, fvf, true);
     }
     if (!b->valid())
@@ -1253,8 +1308,14 @@ HRESULT Device::CreateIndexBuffer(WinApplication* app, x86::CPU& cpu, UINT lengt
     if (!b->valid())
     {
         delete b;
+        bridge::runOomReclaimHook(app, cpu);
         Buffer::releaseIdleRings();
         gpu().drainPending();
+        b = new Buffer(this, KindIndexBuffer, length, usage, pool, format, false);
+    }
+    if (!b->valid())
+    {
+        delete b;
         b = new Buffer(this, KindIndexBuffer, length, usage, pool, format, true);
     }
     if (!b->valid())
@@ -1323,7 +1384,20 @@ HRESULT Device::SetRenderTarget(WinApplication* app, x86::CPU& cpu, DWORD index,
     if (!surface || surface->role() == Surface::RoleDepth
         || (surface->role() == Surface::RoleLevel && (!surface->container() || !surface->container()->desc().target)))
         return D3DERR_INVALIDCALL;
+    Surface* previous = m_state.target;
     bindSlot(m_state.target, surface);
+    // The PiP scene render binds its 256x256 target inside the frame: when the frame did not start with the flag, the
+    // bind opens the dump so that the scene draws into the target are logged too.
+    if (!s_dumping.load(std::memory_order_relaxed) && surface->width() == 256 && surface->height() == 256
+        && rc::ld8(0xb4b31cu) != 0 && pipDumpTake())
+    {
+        s_dumping = true;
+        pf::logInfo("dump: picture-in-picture 256x256 target bound, dump starts mid-frame");
+    }
+    if (s_dumping.load(std::memory_order_relaxed))
+        pf::logInfo("dump: render target %ux%u (was %s %ux%u)", unsigned(surface->width()),
+                    unsigned(surface->height()), previous ? "texture" : "back buffer",
+                    previous ? unsigned(previous->width()) : 0u, previous ? unsigned(previous->height()) : 0u);
     // A new render target resets the viewport to the whole target.
     m_state.viewport = D3DVIEWPORT9{ 0, 0, surface->width(), surface->height(), 0.0f, 1.0f };
     m_viewportValid = false;

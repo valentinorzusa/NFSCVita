@@ -36,6 +36,7 @@ struct State
     x86::reg32                                  chunkNext = 0;  // next free byte of the last chunk
     x86::reg32                                  chunkEnd = 0;
     x86::reg32                                  used = 0;
+    x86::reg32                                  overflowUsed = 0;
     x86::reg32                                  smallChunks = 0;
 
     State()
@@ -186,6 +187,31 @@ x86::reg32 allocate(x86::reg32 size, bool zero)
     return address;
 }
 
+x86::reg32 tryAllocateOverflow(x86::reg32 size)
+{
+    State& s = state();
+    const x86::reg32 rounded = size ? (size + Granularity - 1) & ~(Granularity - 1) : Granularity;
+    MemMap* block = MemMap::tryCreate(rounded, MemMap::High, pf::perf::AllocHeapLarge);
+    if (!block)
+        return 0;
+    const x86::reg32 address = block->getBlockStart();
+    {
+        pf::LwLockGuard guard(s.mutex);
+        s.large[address] = block;
+        s.blocks[address] = Block{size, -2};
+        s.used += size;
+        s.overflowUsed += block->getBlockSize();
+    }
+    return address;
+}
+
+x86::reg32 overflowUsed()
+{
+    State& s = state();
+    pf::LwLockGuard guard(s.mutex);
+    return s.overflowUsed;
+}
+
 bool release(x86::reg32 address)
 {
     State& s = state();
@@ -204,8 +230,10 @@ bool release(x86::reg32 address)
         {
             const auto block = s.large.find(address);
             large = block->second;
+            if (it->second.sizeClass == -2)
+                s.overflowUsed -= large->getBlockSize();
             s.large.erase(block);
-            if (it->second.size >= 8 * 1024 * 1024)
+            if (it->second.sizeClass == -1 && it->second.size >= 8 * 1024 * 1024)
                 pf::logInfo("heap: large block of %u bytes at 0x%08x released", unsigned(it->second.size), unsigned(address));
         }
         s.blocks.erase(it);

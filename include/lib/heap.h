@@ -13,6 +13,10 @@ namespace heap
 
 // Guest address of a new block (16-byte aligned, zeroed when asked), 0 when guest memory is exhausted.
 x86::reg32 allocate(x86::reg32 size, bool zero);
+// Non-fatal 4 KB-aligned high-arena block for TrackStreamer Pool 7 overflow (0 on exhaustion); freed by heap::release.
+x86::reg32 tryAllocateOverflow(x86::reg32 size);
+// Bytes currently held in live TrackStreamer overflow blocks.
+x86::reg32 overflowUsed();
 // False if the address is not a live block.
 bool release(x86::reg32 address);
 // Requested size of a live block, or 0xffffffff.

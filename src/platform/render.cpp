@@ -222,6 +222,7 @@ const FragmentProgramInfo s_fragmentPrograms[FpCount] = {
       s_cworldHeadlightFragment, 3, 0 },
     { "ccar_reflect_f", FLOATS(CCarFragmentConstants), COUNT(s_ccarFragment), s_ccarFragment, 2, 0 },
     { "filter4_sq_f", FLOATS(FilterFragmentConstants), COUNT(s_filterFragment), s_filterFragment, 4, 0 },
+    { "cpip_f", FLOATS(CScreenFragmentConstants), COUNT(s_cscreenFragment), s_cscreenFragment, 2, 0 },
 };
 
 const char* const s_inputNames[UsageCount] = {

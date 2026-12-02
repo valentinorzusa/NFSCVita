@@ -325,6 +325,7 @@ enum FxFamily : uint8_t
     FamilyNone,
     FamilyWorld,        // cworld: the "lowlod" world shaders
     FamilyScreen,       // cscreen: clip-space quads, the texture of sampler 0 shown as it is
+    FamilyPip,          // cscreen: IDI_RVMPIP_FX's inset (MISCMAP1, the 256x256 scene)
     FamilyCar,          // ccar: harmonic diffuse light, paint and decals, no specular or environment map
     FamilyMask,         // cmask: front-end quads cut out by a mask texture (the minimap)
     FamilyParticle,     // cparticle: camera-facing particle and flare quads (not streak_flares)
@@ -346,6 +347,10 @@ FxFamily familyOf(const std::string& name)
     // The scene is drawn into a 640x480 target; visual treatment puts it on the back buffer (run 53's dump).
     if (name == "IDI_VISUALTREATMENT_FX")
         return FamilyScreen;
+    // The boss race's picture-in-picture: a 256x256 scene (MISCMAP1) composited into a clip-space quad. The
+    // fixed-function stand-in shows stage 0, the 128x128 opacity mask, so the inset had no face.
+    if (name == "IDI_RVMPIP_FX")
+        return FamilyPip;
     // IDI_CARNORMALMAP_FX (the tyres) has IDI_CAR_FX's inputs; drawn without its normal map. Through the stand-in its
     // model-space positions landed as clip coordinates: a tread-textured block mid-screen (runs 87-91).
     if (name == "IDI_CAR_FX" || name == "IDI_CARNORMALMAP_FX")
@@ -573,6 +578,7 @@ public:
         effect.own = m_block;
         effect.shared = NoBlock;
         effect.kind = m_family == FamilyScreen ? EffectKindCarbonScreen
+                    : m_family == FamilyPip ? EffectKindCarbonPip
                     : m_family == FamilyCar ? EffectKindCarbonCar
                     : m_family == FamilyMask ? EffectKindCarbonMask
                     : m_family == FamilyParticle ? EffectKindCarbonParticle
@@ -580,8 +586,24 @@ public:
                     : m_family == FamilyUcap ? EffectKindCarbonUcap
                     : m_skyProcedural ? EffectKindCarbonSky : EffectKindCarbonWorld;
         // Car family: the stage the diffuse map is on (s0 in IDI_CAR_FX technique 2, s1 in technique 3).
-        effect.pass = m_family == FamilyCar ? m_diffuseStage : 0;
-        effect.pad[0] = (m_family == FamilyCar && m_carReflectActive && m_envStage >= 0) ? uint8_t(m_envStage) : 0xffu;
+        // Pip family: pass = the stage of MISCMAP1_SAMPLER (s1 in the ps_2_0 technique, s0 in the ps_1_1 one),
+        // pad[0] = the stage of OPACITYMAP_SAMPLER, the mask that gives the inset its alpha.
+        effect.pass = m_family == FamilyCar ? m_diffuseStage : m_family == FamilyPip ? 1 : 0;
+        effect.pad[0] = m_family == FamilyPip ? 0u : 0xffu;
+        if (m_family == FamilyPip && m_technique < m_techniques.size() &&
+            m_pass < m_techniques[m_technique].passes.size())
+        {
+            for (const std::pair<uint32_t, std::string>& sampler : m_techniques[m_technique].passes[m_pass].samplers)
+                if (sampler.first < render::MaxSamplers)
+                {
+                    if (sampler.second == "MISCMAP1_SAMPLER")
+                        effect.pass = uint8_t(sampler.first);
+                    else if (sampler.second == "OPACITYMAP_SAMPLER")
+                        effect.pad[0] = uint8_t(sampler.first);
+                }
+        }
+        else
+            effect.pad[0] = (m_family == FamilyCar && m_carReflectActive && m_envStage >= 0) ? uint8_t(m_envStage) : 0xffu;
         effect.pad[1] = 0;
         for (uint32_t i = 0; i < render::MaxSamplers; ++i)
             textures[i] = nullptr;
@@ -1753,6 +1775,19 @@ void applyFamily(FxEffect& fx, Device& device)
         D3D_LOG_ONCE("d3dx9: Carbon screen effects draw with cscreen_v / cscreen_f");
         return;
     }
+    if (fx.family() == FamilyPip)
+    {
+        // Only the 'pip' techniques are the inset composite; the 'rvm' ones stay on the fixed-function stand-in.
+        const bool pip = fx.m_technique < fx.m_techniques.size() && fx.m_techniques[fx.m_technique].name == "pip";
+        if (!pip)
+        {
+            logStandIn(fx);
+            return;
+        }
+        device.setEffectPass(&fx);
+        D3D_LOG_ONCE("d3dx9: Carbon picture-in-picture draws with cscreen_v / cpip_f");
+        return;
+    }
     Device* d = &device;
     const uint16_t id = fx.block();
     if (fx.family() == FamilyMask)
@@ -1872,7 +1907,7 @@ void applyFamily(FxEffect& fx, Device& device)
         carbonBlockStore(d, id, CarbonPcaY, fx.floatsPtr(fx.m_idx.pcaY, 32, s256), 32);
         carbonBlockStore(d, id, CarbonPcaZ, fx.floatsPtr(fx.m_idx.pcaZ, 32, s256), 32);
         device.setEffectPass(&fx);
-        D3D_LOG_ONCE("d3dx9: Carbon UCAP faces (IDI_UCAP_FX) draw with cucap_v / world_f (setting carbon_bones)");
+        D3D_LOG_ONCE("d3dx9: Carbon UCAP faces (IDI_UCAP_FX) draw with cucap_v / cworld_f (setting carbon_bones)");
         return;
     }
     if (fx.family() == FamilyBone)

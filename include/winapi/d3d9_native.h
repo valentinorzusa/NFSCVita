@@ -41,6 +41,11 @@ bool dumpingFrame();
 using PresentHook = void (*)(WinApplication* app, x86::CPU& cpu);
 void setPresentHook(PresentHook hook);
 
+// Called on the game thread before touching emergency phycont or failing a D3D9 GPU resource allocation: lets the
+// game drain deferred release queues (e.g. Carbon's 3-VBs/frame list at 0x00b1dbf8). Returns true if anything freed.
+using OomReclaimHook = bool (*)(WinApplication* app, x86::CPU& cpu);
+void setOomReclaimHook(OomReclaimHook hook);
+
 // ---- IDirect3DDevice9 ----
 
 HRESULT setTransform(WinApplication* app, x86::CPU& cpu, reg32 device, DWORD state, const float* matrix);

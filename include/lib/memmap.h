@@ -62,6 +62,8 @@ public:
     static void reserveTop(x86::reg32 size);
     // Logs the free ranges, the live blocks per kind, the largest blocks and the added reports.
     static void report(x86::reg32 requested);
+    // Total free bytes and largest contiguous free range (bytes) across the guest arena.
+    static void freeStats(x86::reg32& totalBytes, x86::reg32& largestBytes);
 
     static void fillDebugGraph(x86::reg16* graph);
     static void fillDebugGraph(x86::reg32* graph);

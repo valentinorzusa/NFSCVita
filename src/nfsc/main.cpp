@@ -36,7 +36,15 @@
 #include <vector>
 #include <psp2/ctrl.h>
 
-namespace nfsc { extern uint32_t g_presentedFrames; }   // frame_natives.cpp
+namespace nfsc
+{
+extern uint32_t g_presentedFrames;   // frame_natives.cpp
+uint32_t drainDeferredTextures(win32::WinApplication* app, x86::CPU& cpu);        // load_trace.cpp
+uint32_t drainDeferredVertexBuffers(win32::WinApplication* app, x86::CPU& cpu);   // load_trace.cpp
+void trimCarCache(win32::WinApplication* app, x86::CPU& cpu);                     // load_trace.cpp
+bool oomReclaimCallback(win32::WinApplication* app, x86::CPU& cpu);               // load_trace.cpp
+void installTrackPoolOverflow(win32::WinApplication& app);                        // load_trace.cpp
+}
 #include <psp2/power.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
@@ -644,6 +652,9 @@ void framePresent(win32::WinApplication* app, x86::CPU& cpu)
     poolFillPresent(app);
     simRatePresent(app);
     feLogPresent(app);
+    nfsc::drainDeferredTextures(app, cpu);
+    nfsc::drainDeferredVertexBuffers(app, cpu);
+    nfsc::trimCarCache(app, cpu);
     pokePresent(app);
     poolLogPresent(app);
     if (s_aiDrive)
@@ -887,6 +898,8 @@ int main(int, char**)
             win32::MemMap::reserveTop(74368384);
         // Texture-pack chunk handlers: unlink pending pack data on unload (run 74 crash, texturepacks.cpp).
         nfsc::installTexturePackFix(app);
+        // TrackStreamer Pool 7 overflow into idle guest arena after Y0 unpacks (load_trace.cpp).
+        nfsc::installTrackPoolOverflow(app);
         // Lua AwardPoints null/non-racer guard (police/despawned vehicle crash in 8-car races).
         installLuaCrashFix(app);
         // The EA audio thread runs in parallel with the game, as on PC (audio_thread.cpp).
@@ -941,6 +954,7 @@ int main(int, char**)
         nfsc::prompts::configure();
         nfsc::online::init(app, s_dataDirectory.c_str());
         win32::d3d9::bridge::setPresentHook(framePresent);
+        win32::d3d9::bridge::setOomReclaimHook(&nfsc::oomReclaimCallback);
         if (pf::Config::getBool("boot_race", false))
         {
             app.getMemory<x86::reg32>(0x00a9e620) = 1;

@@ -479,6 +479,29 @@ void MemMap::report(x86::reg32 requested)
     }
 }
 
+void MemMap::freeStats(x86::reg32& totalBytes, x86::reg32& largestBytes)
+{
+    x86::reg32 freeBlocks = 0, largestRun = 0;
+    if (!s_lock)
+    {
+        totalBytes = largestBytes = 0;
+        return;
+    }
+    s_lock->lock();
+    for (x86::reg32 b = nextBlock(0, s_blockCount, true); b < s_blockCount; )
+    {
+        const x86::reg32 end = nextBlock(b, s_blockCount, false);
+        const x86::reg32 run = end - b;
+        freeBlocks += run;
+        if (run > largestRun)
+            largestRun = run;
+        b = nextBlock(end, s_blockCount, true);
+    }
+    s_lock->unlock();
+    totalBytes = freeBlocks * 4096u;
+    largestBytes = largestRun * 4096u;
+}
+
 // Null for an address outside every block.
 MemMap* MemMap::findBlock(x86::reg32 memIndex)
 {

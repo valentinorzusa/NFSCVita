@@ -11,14 +11,19 @@
 // Off (default), each calls the translated body and nothing else.
 
 #include "movies.h"
+#include <lib/heap.h>
 #include <lib/memmap.h>
 #include <lib/winapp.h>
+#include <winapi/d3d9_native.h>
 #include <winapi/kernel32.h>
 #include <platform/config.h>
+#include <platform/gxm.h>
 #include <platform/log.h>
 #include <platform/time.h>
 #include <recomp.h>
 #include <x86.h>
+#include <algorithm>
+#include <cstdio>
 
 namespace win32
 {
@@ -30,10 +35,19 @@ namespace nfsc
 
 void sub_6997a0_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_6b68d0_guest(win32::WinApplication* app, x86::CPU& cpu);
+void sub_725b40(win32::WinApplication* app, x86::CPU& cpu);
+void sub_726090(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7a7230(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7d7440_guest(win32::WinApplication* app, x86::CPU& cpu);
+void sub_7e46c0(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7e6e00_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7e4b30_guest(win32::WinApplication* app, x86::CPU& cpu);
+
+uint32_t drainDeferredTextures(win32::WinApplication* app, x86::CPU& cpu);
+uint32_t drainDeferredVertexBuffers(win32::WinApplication* app, x86::CPU& cpu);
+void trimCarCache(win32::WinApplication* app, x86::CPU& cpu);
+bool oomReclaimCallback(win32::WinApplication* app, x86::CPU& cpu);
+void installTrackPoolOverflow(win32::WinApplication& app);
 
 namespace
 {
@@ -43,9 +57,123 @@ using x86::reg32;
 const reg32 QueueCount = 0x00a995dc, DeferredCount = 0x00a995e4, Running = 0x00a995e0;
 const reg32 UnpackCount = 0x00a995d8, IssuedCount = 0x00a99698, IssuedHead = 0x00a99a94, QueuedHead = 0x00a99c40;
 const reg32 GameFlow = 0x00a99bbc;
-const reg32 LoaderFlag = 0x00b7702c, PreviewState = 0x00b76894;
-const reg32 TrackStreamer = 0x00b70650, TrackStreamerBusy = 0x00a995f8;
+const reg32 CarLoader = 0x00b77018, LoaderFlag = 0x00b7702c, PreviewState = 0x00b76894;
+const reg32 CarLoaderLoaded = 0x00b77034, CarLoaderUsed = 0x00b77038, CarLoaderPool = 0x00b77084;
+const reg32 DeferredVbHead = 0x00b1dbf8, DeferredTexHead = 0x00b1eab0, DeviceLostFlag = 0x00ab09ec;
+const reg32 TrackStreamer = 0x00b70650, TrackStreamerBusy = 0x00a995f8, TrackCompactDepth = 0x00a8ff90;
+const reg32 Pool7AllocAddr = 0x007a2480, Pool7LargestAddr = 0x007a2520;
 const int TraceLines = 30000;
+
+win32::MethodPtr s_origPool7Alloc = nullptr;
+win32::MethodPtr s_origPool7Largest = nullptr;
+
+// TrackStreamer Pool 7 overflow (setting track_overflow_mb, default 40 MB, 0 = off):
+// On Vita, stream_track_kb is capped at 46 MB (vs PC 70 MB) only so the permanent Pool 7 leaves room for Y0's 74.4 MB
+// initial load buffer (city_reserve). Once Y0 unpacks and frees that 74.4 MB, it sits idle at the top of the guest
+// arena while Downtown switchbacks (B41 = 10.34 MB + 7.15 MB compaction, working set 38.8-53.2 MB) overflow Pool 7 and
+// force TrackStreamer (sub_7a7060 -> sub_7a2a90) to permanently drop needed road/world sections even at 0 km/h.
+// Only TrackStreamer section/compaction allocations pass flags 0x2087 (or 0x20c7 with bit 0x40 toggled) while
+// TrackStreamerBusy [0xa995f8] != 0 or TrackCompactDepth [0xa8ff90] != 0, and all three section free sites (0079e75a,
+// 0079a2b5, 006adc6d) are patched to call msvcr71 free(), which frees guest-heap blocks directly and forwards native
+// Pool 7 blocks to bFree. Native Pool 7 is always tried first; only excess spills to 4 KB-aligned high-arena blocks.
+reg32 trackOverflowAvailable(bool compacting)
+{
+    static pf::LazyInt s_capSetting;
+    const int capMb = s_capSetting.get("track_overflow_mb", 40);
+    if (capMb <= 0)
+        return 0u;
+    const reg32 capBytes = reg32(std::min(capMb, 64)) * 1024u * 1024u;
+    const reg32 compactReserve = capBytes > 16u * 1024u * 1024u ? (12u * 1024u * 1024u) : (capBytes / 4u);
+    const reg32 limitBytes = compacting ? capBytes : (capBytes - compactReserve);
+    const reg32 used = win32::heap::overflowUsed();
+    if (used >= limitBytes)
+        return 0u;
+    reg32 totalFree = 0u, largestFree = 0u;
+    win32::MemMap::freeStats(totalFree, largestFree);
+    // Keep 16 MB guest headroom for normal section loads (so overflow stays 0 during Y0's 74.4 MB load),
+    // and 4 MB during compaction (which frees the larger source buffer immediately after copying).
+    const reg32 reserveFree = compacting ? (4u * 1024u * 1024u) : (16u * 1024u * 1024u);
+    if (totalFree <= reserveFree)
+        return 0u;
+    const reg32 guestHeadroom = std::min(totalFree - reserveFree, largestFree);
+    return std::min(limitBytes - used, guestHeadroom);
+}
+
+void pool7AllocHook(win32::WinApplication* app, x86::CPU& cpu)
+{
+    const reg32 size = rc::ld32(cpu.esp + 8u);
+    const reg32 flags = rc::ld32(cpu.esp + 0x14u);
+    s_origPool7Alloc(app, cpu);
+    if (cpu.eax != 0u || size == 0u)
+        return;
+    if ((flags & ~0x40u) != 0x2087u)
+        return;
+    const bool compacting = rc::ld32(TrackCompactDepth) != 0u;
+    const bool streaming = rc::ld8(TrackStreamerBusy) != 0u;
+    if (!streaming && !compacting)
+        return;
+    const reg32 avail = trackOverflowAvailable(compacting);
+    if (size > avail)
+        return;
+    const reg32 addr = win32::heap::tryAllocateOverflow(size);
+    if (!addr)
+        return;
+    cpu.eax = addr;
+    static uint32_t s_allocCount = 0;
+    static uint32_t s_peakMb = 0;
+    const uint32_t usedMb = (win32::heap::overflowUsed() + 512u * 1024u) / (1024u * 1024u);
+    ++s_allocCount;
+    if (s_allocCount <= 12u || usedMb > s_peakMb)
+    {
+        if (usedMb > s_peakMb)
+            s_peakMb = usedMb;
+        pf::logInfo("track_overflow: %s %u KB at 0x%08x (live %u MB, peak %u MB, #%u)",
+                    compacting ? "compact" : "section", unsigned((size + 1023u) / 1024u), unsigned(addr),
+                    unsigned(usedMb), unsigned(s_peakMb), unsigned(s_allocCount));
+    }
+}
+
+void pool7LargestHook(win32::WinApplication* app, x86::CPU& cpu)
+{
+    s_origPool7Largest(app, cpu);
+    if (rc::ld8(TrackStreamerBusy) == 0u)
+        return;
+    const reg32 avail = trackOverflowAvailable(false);
+    if (avail > cpu.eax)
+        cpu.eax = avail;
+}
+
+void logDroppedTrackSections()
+{
+    static reg32 s_lastDropped = 0u;
+    static reg32 s_lastBytes = 0u;
+    const reg32 dropped = rc::ld32(TrackStreamer + 0x214u);
+    const reg32 droppedBytes = rc::ld32(TrackStreamer + 0x210u);
+    if (dropped == s_lastDropped && droppedBytes == s_lastBytes)
+        return;
+    s_lastDropped = dropped;
+    s_lastBytes = droppedBytes;
+    if (dropped == 0u)
+        return;
+    char ids[160];
+    int at = 0;
+    ids[0] = 0;
+    const reg32 limit = std::min<reg32>(dropped, 12u);
+    for (reg32 i = 0; i < limit; ++i)
+    {
+        const reg32 sec = rc::ld32(TrackStreamer + 0x218u + i * 4u);
+        if (!sec || !win32::MemMap::isGuestRange(sec, 0x1cu))
+            continue;
+        const int16_t num = int16_t(rc::ld16(sec + 8u));
+        const reg32 sz = rc::ld32(sec + 0x18u);
+        at += snprintf(ids + at, sizeof(ids) - size_t(at), " %d(%uKB)", int(num), unsigned((sz + 1023u) / 1024u));
+        if (at >= int(sizeof(ids)) - 20)
+            break;
+    }
+    pf::logInfo("track_stream: Pool 7 OOM dropped %u needed section(s) (%u KB, overflow %u KB):%s",
+                unsigned(dropped), unsigned(droppedBytes / 1024u),
+                unsigned(win32::heap::overflowUsed() / 1024u), ids);
+}
 
 bool tracing()
 {
@@ -292,7 +420,7 @@ void fastCarLoadPump(win32::WinApplication* app, x86::CPU& cpu)
     const bool urgentStream = frontEnd || loadingScreen || tsTeleport;
     const uint64_t budgetUs = tsTeleport ? 24000u : (urgentStream ? 18000u : 5000u);
     const uint32_t maxPasses = urgentStream ? 48u : 12u;
-    const uint32_t maxTrackKicks = urgentStream ? 24u : 2u;
+    const uint32_t maxTrackKicks = urgentStream ? 24u : 4u;
     const x86::reg32 retEsp = cpu.esp;
 
     while (!cpu.terminate && s_frameBoostUs < budgetUs && s_framePasses < maxPasses)
@@ -309,6 +437,8 @@ void fastCarLoadPump(win32::WinApplication* app, x86::CPU& cpu)
             sub_6b68d0_guest(app, cpu);
             --s_depth;
             cpu.esp = retEsp;
+            drainDeferredTextures(app, cpu);
+            drainDeferredVertexBuffers(app, cpu);
             ++s_framePasses;
             if (s_trackingCar)
                 ++s_carExtraPasses;
@@ -316,19 +446,24 @@ void fastCarLoadPump(win32::WinApplication* app, x86::CPU& cpu)
                 ++s_tpPasses;
             s_frameBoostUs += pf::ticksUs() - t0;
         }
-        else if (curTsActive && s_frameTrackKicks < maxTrackKicks && rc::ld32(TrackStreamer + 0x20u) == 0u
-                 && rc::ld32(IssuedCount) == 0u && rc::ld32(QueuedHead) == QueuedHead
-                 && kickTrackStreamer(app, cpu, retEsp, curUrgent))
+        else if (curTsActive && s_frameTrackKicks < maxTrackKicks && rc::ld32(TrackStreamer + 0x20u) == 0u)
         {
+            const reg32 prevPhase = rc::ld32(TrackStreamer + 0x1f0u);
+            if (!kickTrackStreamer(app, cpu, retEsp, true))
+                break;
+            drainDeferredTextures(app, cpu);
+            drainDeferredVertexBuffers(app, cpu);
             ++s_frameTrackKicks;
             if (s_trackingTeleport)
                 ++s_tpKicks;
             s_frameBoostUs += pf::ticksUs() - t0;
-            // If TrackStreamer just unloaded sections it sets +0x328=1; during urgent loads let the next pass
-            // immediately allocate & queue into the freed space. Otherwise if no new work was queued, stop spinning.
-            const bool unloadedWait = curUrgent && rc::ld8(TrackStreamer + 0x328u) != 0u;
-            if (!unloadedWait && !hasReadyLoaderWork(frontEnd && curCarLoading) && !hasInFlightRead()
-                && rc::ld32(TrackStreamer + 0x20u) == 0u)
+            // If TrackStreamer just unloaded sections it sets +0x328=1; let the next pass immediately allocate &
+            // queue the next wave's async SD read instead of stalling 1-3 frames idle on every section boundary.
+            const bool unloadedWait = rc::ld8(TrackStreamer + 0x328u) != 0u;
+            const bool madeProgress = unloadedWait || rc::ld32(TrackStreamer + 0x20u) != 0u
+                                   || rc::ld32(TrackStreamer + 0x1f0u) != prevPhase
+                                   || hasReadyLoaderWork(frontEnd && curCarLoading);
+            if (!madeProgress)
                 break;
         }
         else if (curUrgent && (curCarLoading || curTsActive || rc::ld32(QueuedHead) != QueuedHead)
@@ -344,6 +479,8 @@ void fastCarLoadPump(win32::WinApplication* app, x86::CPU& cpu)
             break;
         }
     }
+
+    logDroppedTrackSections();
 
     if (s_trackingCar && rc::ld32(LoaderFlag) == 0)
     {
@@ -363,6 +500,296 @@ void fastCarLoadPump(win32::WinApplication* app, x86::CPU& cpu)
     }
 }
 
+}
+
+// Carbon's eTexture::Uninit (0x00721f10) and texture replacement (0x00725cb2) do NOT Release() D3D9 textures
+// immediately; they append each IDirect3DTexture9* to the circular FIFO at 0x00b1eab0, and the per-frame drainer
+// sub_726090 (0x00726090) releases at most 3 textures per frame. Teleporting across Palmont City unloads hundreds
+// of track textures into 0x00b1eab0 right before an 8-car Race War paints temporary 4 MB 1024x1024 A8R8G8B8 car
+// vinyl textures (sub_7d7580 -> sub_732ca0); those dead 4 MB vinyl textures get trapped behind hundreds of track
+// textures in the 3/frame FIFO (+48 MB VRAM spike -> GPU OOM -> null deref). On PS Vita, Texture::~Texture()
+// already defers GPU frees safely in FrameRenderer::m_pending (checked against both completed GPU frames and async
+// texture uploads), so draining 0x00b1eab0 completely is instant and safe. Setting drain_deferred_textures (on).
+uint32_t drainDeferredTextures(win32::WinApplication* app, x86::CPU& cpu)
+{
+    static pf::LazyBool s_onSetting;
+    if (!s_onSetting.get("drain_deferred_textures", true) || cpu.terminate || !app->holdsContext(cpu))
+        return 0u;
+    static bool s_draining = false;
+    if (s_draining || rc::ld8(DeviceLostFlag) != 0u)
+        return 0u;
+    reg32 head = rc::ld32(DeferredTexHead);
+    if (!head || head == DeferredTexHead || !win32::MemMap::isGuestRange(head, 12))
+        return 0u;
+
+    uint32_t pending = 0;
+    for (reg32 node = head; node && node != DeferredTexHead && pending < 16384u; ++pending)
+    {
+        if (!win32::MemMap::isGuestRange(node, 12))
+            break;
+        const reg32 next = rc::ld32(node);
+        if (next == node)
+            break;
+        node = next;
+    }
+    if (!pending)
+        return 0u;
+
+    const reg32 savedEax = cpu.eax, savedEcx = cpu.ecx, savedEdx = cpu.edx;
+    const reg32 savedEbx = cpu.ebx, savedEsp = cpu.esp, savedEbp = cpu.ebp;
+    const reg32 savedEsi = cpu.esi, savedEdi = cpu.edi, savedIp = cpu.ip;
+    const x86::CPU::Flags savedFlags = cpu.flags;
+
+    s_draining = true;
+    uint32_t passes = 0;
+    while (!cpu.terminate && passes < 4096u)
+    {
+        const reg32 before = rc::ld32(DeferredTexHead);
+        if (!before || before == DeferredTexHead || !win32::MemMap::isGuestRange(before, 12))
+            break;
+        cpu.esp = savedEsp - 4u; // cdecl 0-arg: callee's ret pops this return-address slot
+        sub_726090(app, cpu);
+        cpu.esp = savedEsp;
+        ++passes;
+        if (rc::ld32(DeferredTexHead) == before)
+            break;
+    }
+    s_draining = false;
+
+    cpu.eax = savedEax;
+    cpu.ecx = savedEcx;
+    cpu.edx = savedEdx;
+    cpu.ebx = savedEbx;
+    cpu.esp = savedEsp;
+    cpu.ebp = savedEbp;
+    cpu.esi = savedEsi;
+    cpu.edi = savedEdi;
+    cpu.ip = savedIp;
+    cpu.flags = savedFlags;
+
+    uint32_t remain = 0;
+    for (reg32 node = rc::ld32(DeferredTexHead); node && node != DeferredTexHead && remain < 16384u; ++remain)
+    {
+        if (!win32::MemMap::isGuestRange(node, 12))
+            break;
+        const reg32 next = rc::ld32(node);
+        if (next == node)
+            break;
+        node = next;
+    }
+    const uint32_t drained = pending > remain ? (pending - remain) : 0u;
+    if (drained >= 16u)
+    {
+        static uint32_t s_burstLogs = 0;
+        if (++s_burstLogs <= 24u || (s_burstLogs & (s_burstLogs - 1u)) == 0u)
+            pf::logInfo("vram: drained %u deferred textures from 0xb1eab0 (%u passes)",
+                        unsigned(drained), unsigned(passes));
+    }
+    return drained;
+}
+
+// Carbon's eSolid::UninitGeometry (0x00721e50) does NOT Release() vertex buffers immediately; it appends each VB to
+// the circular list at 0x00b1dbf8, and the per-frame drainer sub_725b40 (0x00725b40) releases at most 3 VBs per frame.
+// One unloaded car enqueues ~400-600 VBs (~4 MB), so browsing cars in Dealership (FeCarSelect.fng) or Crew Management
+// piles up 3,000+ zombie VBs (~25-35 MB of gxm_buffers) for 60+ seconds until CDRAM + movie phycont are exhausted.
+// On PS Vita, Buffer::~Buffer() already defers GPU frees safely in FrameRenderer::m_pending with zero GPU stall, so
+// draining 0x00b1dbf8 completely is both instant and safe. Setting drain_deferred_vbs (default on).
+uint32_t drainDeferredVertexBuffers(win32::WinApplication* app, x86::CPU& cpu)
+{
+    static pf::LazyBool s_onSetting;
+    if (!s_onSetting.get("drain_deferred_vbs", true) || cpu.terminate || !app->holdsContext(cpu))
+        return 0u;
+    static bool s_draining = false;
+    if (s_draining)
+        return 0u;
+    reg32 head = rc::ld32(DeferredVbHead);
+    if (!head || head == DeferredVbHead || !win32::MemMap::isGuestRange(head, 12))
+        return 0u;
+
+    // Count queued VBs before draining (bounded walk).
+    uint32_t pending = 0;
+    for (reg32 node = head; node && node != DeferredVbHead && pending < 16384u; ++pending)
+    {
+        if (!win32::MemMap::isGuestRange(node, 12))
+            break;
+        const reg32 next = rc::ld32(node);
+        if (next == node)
+            break;
+        node = next;
+    }
+    if (!pending)
+        return 0u;
+
+    const reg32 savedEax = cpu.eax, savedEcx = cpu.ecx, savedEdx = cpu.edx;
+    const reg32 savedEbx = cpu.ebx, savedEsp = cpu.esp, savedEbp = cpu.ebp;
+    const reg32 savedEsi = cpu.esi, savedEdi = cpu.edi, savedIp = cpu.ip;
+    const x86::CPU::Flags savedFlags = cpu.flags;
+
+    s_draining = true;
+    uint32_t passes = 0;
+    while (!cpu.terminate && passes < 4096u)
+    {
+        const reg32 before = rc::ld32(DeferredVbHead);
+        if (!before || before == DeferredVbHead || !win32::MemMap::isGuestRange(before, 12))
+            break;
+        cpu.esp = savedEsp - 4u; // cdecl 0-arg: callee's ret pops this return-address slot
+        sub_725b40(app, cpu);
+        cpu.esp = savedEsp;
+        ++passes;
+        if (rc::ld32(DeferredVbHead) == before)
+            break;
+    }
+    s_draining = false;
+
+    cpu.eax = savedEax;
+    cpu.ecx = savedEcx;
+    cpu.edx = savedEdx;
+    cpu.ebx = savedEbx;
+    cpu.esp = savedEsp;
+    cpu.ebp = savedEbp;
+    cpu.esi = savedEsi;
+    cpu.edi = savedEdi;
+    cpu.ip = savedIp;
+    cpu.flags = savedFlags;
+
+    // Count any remainder (expected 0).
+    uint32_t remain = 0;
+    for (reg32 node = rc::ld32(DeferredVbHead); node && node != DeferredVbHead && remain < 16384u; ++remain)
+    {
+        if (!win32::MemMap::isGuestRange(node, 12))
+            break;
+        const reg32 next = rc::ld32(node);
+        if (next == node)
+            break;
+        node = next;
+    }
+    const uint32_t drained = pending > remain ? (pending - remain) : 0u;
+    if (drained >= 64u)
+    {
+        static uint32_t s_burstLogs = 0;
+        if (++s_burstLogs <= 24u || (s_burstLogs & (s_burstLogs - 1u)) == 0u)
+            pf::logInfo("vram: drained %u deferred vertex buffers from 0xb1dbf8 (%u passes)",
+                        unsigned(drained), unsigned(passes));
+    }
+    return drained;
+}
+
+// Carbon's CarLoader (0x00b77018) keeps unused browsed cars cached in Pool 6 (46 MB) until the pool is completely
+// full or slot pool [0xb74d04] has <30 free slots. On PS Vita, 8-10 cached showroom/crew cars hold ~30-35 MB of
+// textures (including 4 MB 1024x1024 vinyl composites) + ~30 MB of geometry VBs, starving CDRAM/phycont.
+// Carbon's own sub_7e46c0(0x00b77018, keepThreshold) walks the LRU list from oldest to newest and ONLY unloads cars
+// with refcount <= 0 (never touching active/displayed cars). Setting car_cache_trim (default on).
+void trimCarCache(win32::WinApplication* app, x86::CPU& cpu)
+{
+    static pf::LazyBool s_onSetting;
+    if (!s_onSetting.get("car_cache_trim", true) || cpu.terminate || !app->holdsContext(cpu))
+        return;
+    static bool s_inTrim = false;
+    if (s_inTrim || s_depth != 0 || s_raceStartWait || nfsc::movies::isPlaying())
+        return;
+    if (rc::ld32(CarLoaderPool) == 0u || rc::ld32(LoaderFlag) != 0u)
+        return;
+    if (rc::ld32(QueueCount) != 0u || rc::ld32(DeferredCount) != 0u || rc::ld32(UnpackCount) != 0u)
+        return;
+
+    const reg32 loaded = rc::ld32(CarLoaderLoaded);
+    const reg32 used = rc::ld32(CarLoaderUsed);
+    const int32_t unused = int32_t(loaded) - int32_t(used);
+    if (unused <= 0)
+        return;
+
+    const reg32 flow = rc::ld32(GameFlow);
+    const uint32_t gpuUsedMb = pf::gxm::Device::get().gpuHeapUsedBytes() >> 20;
+    const uint32_t gpuTotalMb = pf::gxm::Device::get().gpuHeapTotalBytes() >> 20;
+
+    int32_t maxUnused = 0;
+    if (flow == 3u)
+    {
+        // Front end (Garage / Dealership FeCarSelect / Crew Management): keep at most 1 unused car for fast
+        // Left/Right flipping, or 0 once GPU heaps cross 64 MB used / 76 MB reserved.
+        maxUnused = (gpuUsedMb >= 64u || gpuTotalMb >= 76u) ? 0 : 1;
+    }
+    else
+    {
+        // Open world / World Map / races: evict ALL stale unused cars once GPU memory crosses 56 MB used / 66 MB
+        // reserved (e.g. the 7 leftover opponent cars after an 8-car Race War that otherwise pin ~15-20 MB of VBs
+        // and textures into the next Race War), and never keep more than 2 unused cars cached in Pool 6.
+        if (gpuUsedMb >= 56u || gpuTotalMb >= 66u)
+            maxUnused = 0;
+        else if (unused >= 3)
+            maxUnused = 2;
+        else
+            return;
+    }
+    if (unused <= maxUnused)
+        return;
+
+    // sub_7e46c0(this=0x00b77018, keepThreshold) evicts while (loaded - used) >= keepThreshold.
+    const reg32 keepThreshold = reg32(maxUnused + 1);
+    const reg32 savedEax = cpu.eax, savedEcx = cpu.ecx, savedEdx = cpu.edx;
+    const reg32 savedEbx = cpu.ebx, savedEsp = cpu.esp, savedEbp = cpu.ebp;
+    const reg32 savedEsi = cpu.esi, savedEdi = cpu.edi, savedIp = cpu.ip;
+    const x86::CPU::Flags savedFlags = cpu.flags;
+
+    s_inTrim = true;
+    ++s_depth;
+    cpu.ecx = CarLoader;
+    cpu.esp = savedEsp - 8u; // thiscall 1-arg (ret 4): [esp]=ret, [esp+4]=keepThreshold
+    rc::st32(cpu.esp + 0u, 0u);
+    rc::st32(cpu.esp + 4u, keepThreshold);
+    sub_7e46c0(app, cpu);
+    --s_depth;
+    s_inTrim = false;
+
+    cpu.eax = savedEax;
+    cpu.ecx = savedEcx;
+    cpu.edx = savedEdx;
+    cpu.ebx = savedEbx;
+    cpu.esp = savedEsp;
+    cpu.ebp = savedEbp;
+    cpu.esi = savedEsi;
+    cpu.edi = savedEdi;
+    cpu.ip = savedIp;
+    cpu.flags = savedFlags;
+
+    const uint32_t drainedTex = drainDeferredTextures(app, cpu);
+    const uint32_t drainedVbs = drainDeferredVertexBuffers(app, cpu);
+    const reg32 loadedAfter = rc::ld32(CarLoaderLoaded);
+    if (loadedAfter < loaded)
+    {
+        pf::logInfo("car_cache_trim: evicted %u unused car(s) (flow %u, loaded %u->%u, used %u, drained %u tex / %u VBs, "
+                    "gpu %u/%u MB)", unsigned(loaded - loadedAfter), unsigned(flow), unsigned(loaded),
+                    unsigned(loadedAfter), unsigned(used), unsigned(drainedTex), unsigned(drainedVbs),
+                    unsigned(gpuUsedMb), unsigned(gpuTotalMb));
+    }
+}
+
+bool oomReclaimCallback(win32::WinApplication* app, x86::CPU& cpu)
+{
+    const uint32_t drainedTex = drainDeferredTextures(app, cpu);
+    const uint32_t drainedVbs = drainDeferredVertexBuffers(app, cpu);
+    if (drainedTex || drainedVbs)
+        pf::logInfo("d3d9: OOM reclaim drained %u deferred textures (0xb1eab0) and %u deferred VBs (0xb1dbf8)",
+                    unsigned(drainedTex), unsigned(drainedVbs));
+    return drainedTex != 0u || drainedVbs != 0u;
+}
+
+void installTrackPoolOverflow(win32::WinApplication& app)
+{
+    const int capMb = pf::Config::getInt("track_overflow_mb", 40);
+    if (capMb <= 0)
+    {
+        pf::logInfo("track_overflow: disabled (track_overflow_mb=%d)", capMb);
+        return;
+    }
+    s_origPool7Alloc = app.replaceMethod(Pool7AllocAddr, &pool7AllocHook);
+    s_origPool7Largest = app.replaceMethod(Pool7LargestAddr, &pool7LargestHook);
+    if (!s_origPool7Alloc || !s_origPool7Largest)
+        pf::logError("track_overflow: Pool 7 callbacks 0x%08x / 0x%08x not registered",
+                     unsigned(Pool7AllocAddr), unsigned(Pool7LargestAddr));
+    else
+        pf::logInfo("track_overflow: Pool 7 high-arena overflow enabled (cap %d MB, setting track_overflow_mb)",
+                    std::min(capMb, 64));
 }
 
 namespace native
@@ -393,6 +820,9 @@ void sub_6b68d0(win32::WinApplication* app, x86::CPU& cpu)
         raceStartYield(app, cpu);
         pumpYield(app, cpu);
         fastCarLoadPump(app, cpu);
+        drainDeferredTextures(app, cpu);
+        drainDeferredVertexBuffers(app, cpu);
+        trimCarCache(app, cpu);
     }
     if (work && tracing())
         pf::logInfo("load_trace: run depth %d done | queue %u deferred %u flag %u", s_depth,

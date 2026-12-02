@@ -97,6 +97,9 @@ public:
     void release(render::BufferStorage* buffer);
     // Game thread: frees every pending released resource whose frames have finished (waiting for submitted frames).
     void drainPending();
+    // Game thread: combined bytes currently allocated / reserved in GXM texture + buffer heaps.
+    uint32_t gpuHeapUsedBytes() const;
+    uint32_t gpuHeapTotalBytes() const;
     // Game thread: points a texture's GXM descriptor at an external GPU-mapped NV12/NV21 buffer (SceAvPlayer video).
     // formatMode: 0=YUV420P2_CSC0, 1=YUV420P2_CSC1, 2=YVU420P2_CSC0, 3=YVU420P2_CSC1. Returns 0 on success.
     int  setTextureExternalYuv(render::TextureStorage* texture, const void* yuvData, uint32_t width, uint32_t height,

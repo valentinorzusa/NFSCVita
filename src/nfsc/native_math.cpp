@@ -488,9 +488,10 @@ void sub_46fcc0(win32::WinApplication* app, x86::CPU& cpu)
 // 0079a910 is called exclusively from 0079fa60 (0079fbbe) right after model LOD selection into [esp_79fa60 + 0x14]
 // and right before 0079fbd5 drops any instance whose chosen model is 0. With g_WorldLodLevel < 2, Carbon picks the
 // low-detail slot [ebx + 0x30] for everything; cranes, towers and upper-skyscraper structures have [ebx + 0x30] == 0
-// and disappear. Setting crane_fallback (default on) falls back to [ebx + 0x28] ONLY when [ebx + 0x30] is null,
-// the object is visible in the main view (size >= 18), and its bounding radius [info + 0x38] >= crane_fallback_min_radius
-// (default 8.0 m), preserving cranes/skyline while keeping small street props from inflating draw calls.
+// and disappear. Setting crane_fallback (default on) falls back to [ebx + 0x28] ONLY when [ebx + 0x30] is null and the
+// object is visible in the main view, either as a crane (size >= 18 and bounding radius [info + 0x38] >=
+// crane_fallback_min_radius, default 8.0 m) or as an object with no low LOD at all (size >= missing_lod_min_size, which
+// may be below 18 px: gates, barriers and pursuit breakers would otherwise pop in at ~20 m).
 void sub_79a910(win32::WinApplication* app, x86::CPU& cpu)
 {
     static pf::LazyBool s_craneFallback_setting;
@@ -502,13 +503,15 @@ void sub_79a910(win32::WinApplication* app, x86::CPU& cpu)
     {
         const reg32 chosen = rc::ld32(cpu.esp + 0x1cu);
         const int32_t size = int32_t(rc::ld32(cpu.esp + 0x20u));
-        if (chosen == 0 && size >= 18)
+        const bool craneSized = size >= 18;
+        if (chosen == 0 && (craneSized || (missingLodMinSize >= 0 && size >= missingLodMinSize)))
         {
             const reg32 info = rc::ld32(cpu.esp + 4u);
             if (info && rc::ld32(info + 0x30u) == 0)
             {
                 const float rawRadius = rc::ldf32(info + 0x38u);
-                if (rawRadius >= s_minRadius || (missingLodMinSize >= 0 && size >= missingLodMinSize))
+                if ((craneSized && rawRadius >= s_minRadius)
+                    || (missingLodMinSize >= 0 && size >= missingLodMinSize))
                 {
                     const reg32 highLod = rc::ld32(info + 0x28u);
                     if (highLod)

@@ -952,18 +952,19 @@ static inline void sceneryEnqueueOne(win32::WinApplication* app, x86::CPU& cpu, 
     }
 
     // Preserve crane_fallback (identical to native_math.cpp::sub_79a910): keep large structures (radius >= craneMinRadius)
-    // at full distance (size >= 18) AND rescue smaller map entities lacking a low-LOD mesh (info+0x30 == 0) in the main
-    // view once they reach missing_lod_min_size (default 24 px), so world_detail=0 never makes signs, pillars, barriers,
+    // at full distance (size >= 18) AND rescue map entities lacking a low-LOD mesh (info+0x30 == 0) in the main view once
+    // they reach missing_lod_min_size (default 24 px), so world_detail=0 never makes signs, pillars, barriers, gates,
     // storefronts or pursuit breakers vanish completely while distant tiny clutter and mirror/envmap views stay culled.
-    if (ctx.craneFallback && model == 0u && size >= 18 && rc::ld32(0x00a65370u) < 2u && rc::ld32(0x00ab0b98u) == 0u
+    // The crane branch keeps its 18 px floor; the missing-LOD branch honours the setting below 18 px (a gate at 10 px is
+    // ~35 m out instead of ~20 m) because it is the only LOD those objects have.
+    if (ctx.craneFallback && model == 0u && rc::ld32(0x00a65370u) < 2u && rc::ld32(0x00ab0b98u) == 0u
         && rc::ld32(info + 0x30u) == 0u)
     {
-        const float rawRadius = rc::ldf32(info + 0x38u);
-        if (rawRadius >= ctx.craneMinRadius
-            || ((ctx.viewFlags & 0x3040u) == 0u && ctx.missingLodMinSize >= 0 && size >= ctx.missingLodMinSize))
-        {
+        const bool crane = size >= 18 && rc::ldf32(info + 0x38u) >= ctx.craneMinRadius;
+        const bool noLowLod = (ctx.viewFlags & 0x3040u) == 0u && ctx.missingLodMinSize >= 0
+                           && size >= ctx.missingLodMinSize;
+        if (crane || noLowLod)
             model = rc::ld32(info + 0x28u);
-        }
     }
 
     // Inline sub_79a910_guest fast path: bit 0 caches whether the scenery info's extra-draw check was evaluated.

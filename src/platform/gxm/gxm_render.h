@@ -30,6 +30,8 @@ public:
                    bool allowUserMain = true);            // null when no block can be added
     void free(void* pointer);
     uint32_t largestHole() const;
+    uint32_t usedBytes() const { return m_usedBytes; }
+    uint32_t totalBytes() const { return m_totalBytes; }
     void appendHostUse(std::string& line, const char* name) const;
     void failed(uint32_t size);           // logs the heap and the free memory
 
@@ -180,6 +182,14 @@ public:
     void release(render::DepthStorage* depth);
     void release(render::BufferStorage* buffer);
     void drainPending();
+    uint32_t heapUsedBytes() const
+    {
+        return (m_textureHeap ? m_textureHeap->usedBytes() : 0u) + (m_bufferHeap ? m_bufferHeap->usedBytes() : 0u);
+    }
+    uint32_t heapTotalBytes() const
+    {
+        return (m_textureHeap ? m_textureHeap->totalBytes() : 0u) + (m_bufferHeap ? m_bufferHeap->totalBytes() : 0u);
+    }
     int  setTextureExternalYuv(render::TextureStorage* texture, const void* yuvData, uint32_t width, uint32_t height,
                                uint32_t formatMode);
     void clearTextureExternal(render::TextureStorage* texture);

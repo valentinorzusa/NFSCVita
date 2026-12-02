@@ -28,6 +28,7 @@ namespace nfsc
 {
 
 void sub_725c80_guest(win32::WinApplication* app, x86::CPU& cpu);
+uint32_t drainDeferredTextures(win32::WinApplication* app, x86::CPU& cpu);
 
 namespace
 {
@@ -787,6 +788,7 @@ namespace native
 // 0x00725c80 (thiscall, ecx = TextureInfo*): uploads a texture pack entry into D3D9.
 void sub_725c80(win32::WinApplication* app, x86::CPU& cpu)
 {
+    drainDeferredTextures(app, cpu);
     patchTextureInfo(cpu.ecx);
     sub_725c80_guest(app, cpu);
 }

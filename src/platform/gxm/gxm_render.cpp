@@ -30,7 +30,7 @@
     X(cparticle_v) X(cparticle_f) X(cparticle_f_atest) \
     X(csky_v) X(csky_f) X(csky_f_atest) X(cucap_v) \
     X(cworldhl_v) X(cworldhl_f) X(cworldhl_f_atest) \
-    X(ccar_reflect_v) X(ccar_reflect_f) X(ccar_reflect_f_atest) X(filter4_sq_f)
+    X(ccar_reflect_v) X(ccar_reflect_f) X(ccar_reflect_f_atest) X(filter4_sq_f) X(cpip_f) X(cpip_f_atest)
 
 extern "C" {
 #define NFSU_DECLARE_SHADER(name) extern const unsigned char shader_##name[];

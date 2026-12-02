@@ -864,7 +864,8 @@ enum : uint8_t
     EffectKindCarbonSky = 0x45,     // sky technique 0 (csky_v / csky_f): clouds stage 0, moon stage 1
     EffectKindCarbonBone = 0x46,    // skinned meshes, IDI_WORLDBONE_FX (UG1VITA's worldbone_v / world_f): stage 0
     EffectKindCarbonUcap = 0x47,    // UCAP faces, IDI_UCAP_FX (cucap_v / world_f): stage 0
-    EffectKindCarbonCarReflect = 0x48 // car environment reflection overlay (car_v / car_f): env cube on slot 1
+    EffectKindCarbonCarReflect = 0x48, // car environment reflection overlay (car_v / car_f): env cube on slot 1
+    EffectKindCarbonPip = 0x49      // IDI_RVMPIP_FX: the inset shows MISCMAP1 (the 256x256 scene), not the mask
 };
 enum CarbonSlot : uint8_t
 {

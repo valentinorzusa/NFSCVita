@@ -1270,6 +1270,16 @@ void Device::drainPending()
     m_impl->frames.drainPending();
 }
 
+uint32_t Device::gpuHeapUsedBytes() const
+{
+    return m_impl ? m_impl->frames.heapUsedBytes() : 0u;
+}
+
+uint32_t Device::gpuHeapTotalBytes() const
+{
+    return m_impl ? m_impl->frames.heapTotalBytes() : 0u;
+}
+
 int Device::setTextureExternalYuv(render::TextureStorage* texture, const void* yuvData, uint32_t width,
                                   uint32_t height, uint32_t formatMode)
 {

@@ -1,0 +1,21 @@
+// Carbon IDI_RVMPIP_FX (pip technique): the inset scene (MISCMAP1) with the opacity mask's alpha (OPACITYMAP,
+// PIP_MASK). The ps_2_0 shader of the effect outputs the LUT colour of the scene with the mask's alpha; with the
+// LUT absent the colour is the scene itself. The alpha cuts the quad to the mirror's opening under the effect's
+// SRCALPHA / INVSRCALPHA blend (its scene target is cleared to alpha 0, so its own alpha is not the mask).
+
+float4 main(
+    float2 vTex0 : TEXCOORD0,
+    uniform sampler2D uTex0,          // MISCMAP1: the 256x256 scene
+    uniform sampler2D uTex1,          // OPACITYMAP: PIP_MASK
+    uniform float4 uAlphaTest,
+    uniform float4 uDebug) : COLOR
+{
+    float4 c = tex2D(uTex0, vTex0);
+    c.a = tex2D(uTex1, vTex0).a;
+    c.rgb = max(c.rgb, float3(0.3, 0.0, 0.0) * uDebug.x);
+#ifdef ATEST
+    if (uAlphaTest.x * saturate(c.a) < uAlphaTest.y)
+        discard;
+#endif
+    return c;
+}

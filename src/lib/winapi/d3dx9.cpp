@@ -553,6 +553,10 @@ int effectSamplerStage(const EffectDraw& effect, uint32_t slot)
     // World: stages 1 and 2 hold the projected headlight's textures (cworldhl; unused by cworld).
     if (effect.kind == EffectKindCarbonWorld)
         return slot < 3 ? int(slot) : -1;
+    // PiP: unit 0 shows the scene (MISCMAP1), unit 1 the opacity mask (OPACITYMAP); the pass names both stages.
+    if (effect.kind == EffectKindCarbonPip)
+        return slot == 0 ? int(effect.pass)
+             : slot == 1 ? (effect.pad[0] < render::MaxSamplers ? int(effect.pad[0]) : 0) : -1;
     if (effect.kind == EffectKindCarbonScreen
         || effect.kind == EffectKindCarbonParticle || effect.kind == EffectKindCarbonBone
         || effect.kind == EffectKindCarbonUcap)
@@ -711,8 +715,10 @@ void effectBinding(const EffectDraw& effect, const float* own, const float* shar
     }
     if (effect.kind == EffectKindCarbonUcap)
     {
+        // UCAP faces: cucap_v outputs vColor = 0.5; cworld_f scales RGB by uScale.x (= 2 * face_brightness)
+        // so character faces match IDI_WORLDBONE_FX's nighttime lighting instead of rendering at 1.0 fullbright.
         b.vertexProgram = render::VpCUcap;
-        b.fragmentProgram = render::FpWorldBone;
+        b.fragmentProgram = render::FpCWorld;
         b.samplerCount = 1;
         b.samplers[0] = samplerOf(render::AddressWrap, true);
         b.deviceStates = true;
@@ -754,6 +760,18 @@ void effectBinding(const EffectDraw& effect, const float* own, const float* shar
         b.fragmentProgram = render::FpCMask;
         b.samplerCount = 2;
         b.samplers[0] = samplerOf(render::AddressClamp, true);
+        b.samplers[1] = samplerOf(render::AddressClamp, false);
+        b.deviceStates = true;
+        return;
+    }
+    if (effect.kind == EffectKindCarbonPip)
+    {
+        // IDI_RVMPIP_FX: the inset shows MISCMAP1 (effect.pass) with the alpha of OPACITYMAP (unit 1), a clip-space
+        // quad of the dedicated composite program (cpip_f).
+        b.vertexProgram = render::VpCScreen;
+        b.fragmentProgram = render::FpCPip;
+        b.samplerCount = 2;
+        b.samplers[0] = samplerOf(render::AddressClamp, false);
         b.samplers[1] = samplerOf(render::AddressClamp, false);
         b.deviceStates = true;
         return;
@@ -828,7 +846,7 @@ void effectBinding(const EffectDraw& effect, const float* own, const float* shar
 
 void effectVertexConstants(const EffectDraw& effect, const float* own, const float* shared, float* out)
 {
-    if (effect.kind == EffectKindCarbonScreen)
+    if (effect.kind == EffectKindCarbonScreen || effect.kind == EffectKindCarbonPip)
         return;
     if (effect.kind == EffectKindCarbonMask)
     {
@@ -1053,15 +1071,27 @@ void effectFragmentConstants(const EffectDraw& effect, const float* own, const f
 {
     static pf::LazyBool debug_setting;
     const float debug = debug_setting.get("debug_carbon_colors", false) ? 1.0f : 0.0f;
-    if (effect.kind == EffectKindCarbonScreen)
+    if (effect.kind == EffectKindCarbonScreen || effect.kind == EffectKindCarbonPip)
     {
         render::CScreenFragmentConstants& c = *reinterpret_cast<render::CScreenFragmentConstants*>(out);
         c.debug[0] = debug;
         c.debug[1] = c.debug[2] = c.debug[3] = 0.0f;
         return;
     }
-    if (effect.kind == EffectKindCarbonMask || effect.kind == EffectKindCarbonBone || effect.kind == EffectKindCarbonUcap)
+    if (effect.kind == EffectKindCarbonMask || effect.kind == EffectKindCarbonBone)
         return;
+    if (effect.kind == EffectKindCarbonUcap)
+    {
+        static pf::LazyFloat s_boneBrightness;
+        static pf::LazyFloat s_faceBrightness;
+        const float bone = s_boneBrightness.get("bone_brightness", 0.58f, 0.1001f, 2.0f);
+        const float face = s_faceBrightness.get("face_brightness", bone, 0.1001f, 2.0f);
+        render::CWorldFragmentConstants& c = *reinterpret_cast<render::CWorldFragmentConstants*>(out);
+        c.scale[0] = 2.0f * face;
+        c.scale[1] = debug;
+        c.scale[2] = c.scale[3] = 0.0f;
+        return;
+    }
     if (effect.kind == EffectKindCarbonSky)
     {
         render::CSkyFragmentConstants& c = *reinterpret_cast<render::CSkyFragmentConstants*>(out);
